@@ -6,7 +6,7 @@
 import { z } from "zod";
 import { McpServer, type ToolContext } from "../mcp-server.js";
 import { OpenCodeClient } from "../client.js";
-import { JobService, observeSession, type JobSnapshot } from "../jobs.js";
+import { JobService, observeSession, readSessionMessages, type JobSnapshot } from "../jobs.js";
 import { createRequestContext, abortableSleep, withAbort } from "../async.js";
 import { dispatchShape, runShape } from "../job-contract.js";
 import { switchSessionModel } from "./message.js";
@@ -66,53 +66,60 @@ async function waitForSnapshot(
  * Send a prompt and wait for its turn to finish. OpenCode 2.x prompts are
  * queued in the session inbox and return immediately; the experimental wait
  * endpoint long-polls until the session is idle. Resolves with the final
- * assistant message of that turn, or the partial state when the deadline
- * elapses.
+ * assistant message of that turn, or — flagged via `timedOut` — the partial
+ * state when the deadline elapses.
  */
 async function promptAndWait(
   client: OpenCodeClient,
   sessionId: string,
   text: string,
   opts: { agent?: string; directory?: string; signal?: AbortSignal; timeoutMs?: number },
-): Promise<{ user: Record<string, unknown>; assistant?: Record<string, unknown>; idle?: Record<string, unknown> }> {
+): Promise<{ user: Record<string, unknown>; assistant?: Record<string, unknown>; idle?: Record<string, unknown>; timedOut: boolean }> {
   const directory = normalizeDirectory(opts.directory);
+  // 2.x prompts accept neither an agent nor a model; switch the session first.
+  if (opts.agent) {
+    await client.post(`/api/session/${encodeURIComponent(sessionId)}/agent`, { agent: opts.agent }, { ...(opts.signal ? { signal: opts.signal } : {}), directory });
+  }
+  // delivery "queue" keeps the prompt a separate turn: the default "steer"
+  // would merge it into a still-running turn.
   const user = await client.post<Record<string, unknown>>(
     `/api/session/${encodeURIComponent(sessionId)}/prompt`,
-    { text, ...(opts.agent ? { agent: opts.agent } : {}) },
+    { text, delivery: "queue" },
     { ...(opts.signal ? { signal: opts.signal } : {}), directory },
   );
   const messageId = typeof user?.id === "string" ? user.id : undefined;
 
+  let timedOut = false;
   const waitContext = createRequestContext({ signal: opts.signal, timeout: opts.timeoutMs ?? 600_000 });
   try {
     await client.post(`/api/experimental/session/${encodeURIComponent(sessionId)}/wait`, undefined, {
       signal: waitContext.signal, deadline: waitContext.deadline, directory,
     });
   } catch (error) {
-    // A timeout leaves the turn running; fall through and read partial state.
-    // A caller cancellation must propagate instead.
+    // Only the wait's own deadline leaves the turn legitimately running;
+    // every other failure (unauthorized, not found, unavailable, network)
+    // must surface instead of masquerading as a finished or partial answer.
     if (opts.signal?.aborted) throw error;
+    if (!waitContext.signal.aborted) throw error;
+    timedOut = true;
   } finally {
     waitContext.dispose();
   }
 
-  const response = await client.get<unknown>(
-    `/api/session/${encodeURIComponent(sessionId)}/message`,
-    { limit: "100" },
-    directory,
-    { ...(opts.signal ? { signal: opts.signal } : {}) },
-  );
-  if (!Array.isArray(response)) throw new Error("Invalid session message response");
-  // Messages arrive newest-first; normalize to ascending creation order.
-  const messages = [...response].sort((a: any, b: any) =>
-    (a?.time?.created ?? 0) - (b?.time?.created ?? 0) || String(a?.id ?? "").localeCompare(String(b?.id ?? "")));
+  const messages = await readSessionMessages(client, sessionId, directory,
+    { ...(opts.signal ? { signal: opts.signal } : {}) }, { targetId: messageId });
   const targetIndex = messageId ? messages.findIndex((message: any) => message?.id === messageId) : -1;
-  // The turn is everything after our user message: assistant* then idle.
-  const turn = targetIndex >= 0 ? messages.slice(targetIndex + 1) : [];
+  // The turn is everything after our user message, up to and including the
+  // idle marker that closes it. A newer queued turn starts only after that
+  // marker, so it never cuts into this slice.
+  const rest = targetIndex >= 0 ? messages.slice(targetIndex + 1) : [];
+  const idleIndex = rest.findIndex((message: any) => message?.type === "idle");
+  const turn = idleIndex >= 0 ? rest.slice(0, idleIndex + 1) : rest;
   return {
     user,
     assistant: turn.filter((message: any) => message?.type === "assistant").at(-1),
-    idle: turn.find((message: any) => message?.type === "idle"),
+    idle: idleIndex >= 0 ? rest[idleIndex] : undefined,
+    timedOut,
   };
 }
 
@@ -297,10 +304,11 @@ export function registerWorkflowTools(
       let sessionId: string | undefined;
       try {
         directory = normalizeDirectory(directory);
-        // 1. Create session — v2 takes the model and location in the body.
+        // 1. Create session — v2 takes the agent, model and location in the body.
         const model = applyModelDefaults(providerID, modelID);
         const session = (await client.post("/api/session", {
           title: title ?? prompt.slice(0, 80),
+          ...(agent ? { agent } : {}),
           ...(model ? { model: { id: model.modelID, providerID: model.providerID, ...(variant ? { variant } : {}) } } : {}),
           ...(directory ? { location: { directory } } : {}),
         }, { ...(extra?.signal ? { signal: extra.signal } : {}) })) as Record<string, unknown>;
@@ -308,7 +316,7 @@ export function registerWorkflowTools(
         if (!sessionId) throw new Error("OpenCode returned a session without an ID");
 
         // 2. Prompt and wait for the turn to finish
-        const { assistant, idle } = await promptAndWait(client, sessionId, prompt, { agent, directory, signal: extra?.signal });
+        const { assistant, idle, timedOut } = await promptAndWait(client, sessionId, prompt, { directory, signal: extra?.signal });
         const response = assistant ?? idle;
 
         // 3. Analyze for auth / empty response issues
@@ -319,12 +327,16 @@ export function registerWorkflowTools(
         const dirLabel = directory ? `Directory: ${directory}` : "Directory: (server default)";
         const parts = [`${dirLabel}\nSession: ${sessionId}`];
         if (formatted) parts.push(formatted);
+        if (timedOut) {
+          parts.push(`\n--- TIMEOUT ---\nStill running after the wait deadline; this is a partial answer. Use opencode_wait({sessionId: "${sessionId}"}) to keep waiting or opencode_session_abort to stop it.`);
+        }
         if (idle?.outcome === "failed" && !analysis.hasError) {
           parts.push(`\n--- WARNING ---\nThe run failed${idle.error ? `: ${JSON.stringify(idle.error)}` : ""}.`);
         } else if (analysis.warning) {
           parts.push(`\n--- WARNING ---\n${analysis.warning}`);
         }
-        return toolResult(parts.join("\n\n"), analysis.hasError || idle?.outcome === "failed", { sessionId, directory, data: response });
+        return toolResult(parts.join("\n\n"), analysis.hasError || idle?.outcome === "failed" || timedOut,
+          { sessionId, directory, data: response, ...(timedOut ? { timedOut: true } : {}) });
       } catch (e) {
         const result = toolError(e);
         return { ...result, content: [{ type: "text" as const, text: `${sessionId ? `Session: ${sessionId}\n` : ""}${result.content[0].text}` }], structuredContent: { sessionId, directory } };
@@ -360,12 +372,15 @@ export function registerWorkflowTools(
           }
         }
 
-        const { assistant, idle } = await promptAndWait(client, sessionId, prompt, { agent, directory, signal: extra?.signal });
+        const { assistant, idle, timedOut } = await promptAndWait(client, sessionId, prompt, { agent, directory, signal: extra?.signal });
         const response = assistant ?? idle;
         const analysis = analyzeMessageResponse(response);
         const formatted = formatMessageResponse(response);
         const parts: string[] = [];
         if (formatted) parts.push(formatted);
+        if (timedOut) {
+          parts.push(`\n--- TIMEOUT ---\nStill running after the wait deadline; this is a partial answer. Use opencode_wait({sessionId: "${sessionId}"}) to keep waiting or opencode_session_abort to stop it.`);
+        }
         if (idle?.outcome === "failed" && !analysis.hasError) {
           parts.push(`\n--- WARNING ---\nThe run failed${idle.error ? `: ${JSON.stringify(idle.error)}` : ""}.`);
         } else if (analysis.warning) {
@@ -377,8 +392,8 @@ export function registerWorkflowTools(
         }
         return toolResult(
           parts.join("\n\n") || "Empty response.",
-          analysis.hasError || idle?.outcome === "failed",
-          { sessionId, directory, data: response },
+          analysis.hasError || idle?.outcome === "failed" || timedOut,
+          { sessionId, directory, data: response, ...(timedOut ? { timedOut: true } : {}) },
         );
       } catch (e) {
         const result = toolError(e);

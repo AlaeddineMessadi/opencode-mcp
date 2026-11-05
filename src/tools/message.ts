@@ -2,7 +2,7 @@ import { z } from "zod";
 import { McpServer } from "../mcp-server.js";
 import { OpenCodeClient } from "../client.js";
 import { createRequestContext } from "../async.js";
-import { createMessageId } from "../jobs.js";
+import { createMessageId, readSessionMessages } from "../jobs.js";
 import {
   toolResult,
   toolError,
@@ -120,9 +120,13 @@ export function registerMessageTools(
             await switchSessionModel(client, sessionId, current.providerID, current.id, variant, directory);
           }
         }
-        const body: Record<string, unknown> = { text };
-        if (agent) body.agent = agent;
-        const submitted = await client.post(`/api/session/${encodeURIComponent(sessionId)}/prompt`, body, { directory }) as Record<string, unknown>;
+        // 2.x prompts accept neither an agent nor a model; switch the session first.
+        if (agent) {
+          await client.post(`/api/session/${encodeURIComponent(sessionId)}/agent`, { agent }, { directory });
+        }
+        // delivery "queue" keeps this prompt a separate turn: the default
+        // "steer" would merge it into a still-running turn.
+        const submitted = await client.post(`/api/session/${encodeURIComponent(sessionId)}/prompt`, { text, delivery: "queue" }, { directory }) as Record<string, unknown>;
         const messageId = typeof submitted?.id === "string" ? submitted.id : undefined;
 
         // Wait for the session to become idle, then read the answer.
@@ -135,16 +139,16 @@ export function registerMessageTools(
           context.dispose();
         }
 
-        const messages = (await client.get(`/api/session/${encodeURIComponent(sessionId)}/message`, { limit: "50" }, directory)) as Array<Record<string, unknown>>;
-        // Messages arrive newest-first. Find the assistant answer for this turn:
-        // the newest assistant message at or after our user message.
-        const ordered = [...messages].reverse();
-        const userIndex = messageId ? ordered.findIndex((m) => m.id === messageId) : -1;
-        const tail = userIndex >= 0 ? ordered.slice(userIndex) : ordered;
-        const assistant = [...tail].reverse().find((m) => m.type === "assistant");
-        // The idle marker that closes this turn follows our user message; without
-        // a known message ID fall back to the newest one.
-        const idle = userIndex >= 0 ? tail.find((m) => m.type === "idle") : [...ordered].reverse().find((m) => m.type === "idle");
+        const messages = await readSessionMessages(client, sessionId, directory, {}, { targetId: messageId });
+        const targetIndex = messageId ? messages.findIndex((m) => m?.id === messageId) : -1;
+        // The turn is everything after our user message, up to and including
+        // the idle marker that closes it; a newer queued turn starts only
+        // after that marker.
+        const rest = targetIndex >= 0 ? messages.slice(targetIndex + 1) : messages;
+        const idleIndex = rest.findIndex((m) => m?.type === "idle");
+        const turn = idleIndex >= 0 ? rest.slice(0, idleIndex + 1) : rest;
+        const assistant = [...turn].reverse().find((m) => m?.type === "assistant");
+        const idle = idleIndex >= 0 ? rest[idleIndex] : undefined;
 
         const response = assistant ?? submitted;
         const analysis = analyzeMessageResponse(response);
@@ -199,9 +203,13 @@ export function registerMessageTools(
             await switchSessionModel(client, sessionId, current.providerID, current.id, variant, directory);
           }
         }
-        const body: Record<string, unknown> = { id: messageId, text };
-        if (agent) body.agent = agent;
-        await client.post(`/api/session/${encodeURIComponent(sessionId)}/prompt`, body, { directory });
+        // 2.x prompts accept neither an agent nor a model; switch the session first.
+        if (agent) {
+          await client.post(`/api/session/${encodeURIComponent(sessionId)}/agent`, { agent }, { directory });
+        }
+        // delivery "queue" keeps this prompt a separate turn: the default
+        // "steer" would merge it into a still-running turn.
+        await client.post(`/api/session/${encodeURIComponent(sessionId)}/prompt`, { id: messageId, text, delivery: "queue" }, { directory });
         return toolResult(
           `Message sent asynchronously. Use opencode_wait({sessionId: "${sessionId}", messageId: "${messageId}"}) to observe this exact turn.`,
           false,

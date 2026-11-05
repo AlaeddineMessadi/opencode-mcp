@@ -35,7 +35,7 @@ describe("SDK HTTP integration", () => {
       if (path.endsWith("/wait")) {
         // Deliberately never answer the blocking wait endpoint. A regression
         // that waits for inference during dispatch fails the test timeout.
-      } else if (path.endsWith("/model") || path.endsWith("/command")) {
+      } else if (path.endsWith("/model") || path.endsWith("/command") || path.endsWith("/agent")) {
         res.writeHead(204).end();
       } else if (path.endsWith("/prompt")) {
         // v2 prompts return the queued user message immediately.
@@ -103,9 +103,10 @@ describe("SDK HTTP integration", () => {
       model: { id: "model", providerID: "fixture", variant: "high" },
       location: { directory: "/remote/project" },
     });
-    // ...and the prompt carries only the pre-assigned message ID and text.
+    // ...and the queued prompt carries only the pre-assigned message ID and
+    // text, with delivery "queue" so it runs as its own turn.
     expect(requests[1].url.pathname).toBe("/api/session/http-session/prompt");
-    expect(requests[1].body).toEqual({ id: expect.stringMatching(/^msg_/), text: "Background task" });
+    expect(requests[1].body).toEqual({ id: expect.stringMatching(/^msg_/), text: "Background task", delivery: "queue" });
   }, 1500);
 
   it("switches the model on an existing session before prompting", async () => {

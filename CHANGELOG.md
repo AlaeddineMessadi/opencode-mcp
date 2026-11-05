@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+Review fixes for the OpenCode 2.x port; request shapes verified against a live OpenCode 2.2.5 server.
+
+- Select agents through the session agent surface: new sessions take `agent` at creation, existing sessions switch with `POST /api/session/{id}/agent`. The 2.x prompt endpoint silently drops an `agent` field.
+- Queue prompts with `delivery: "queue"` so a prompt dispatched while a turn runs executes as its own turn; the server's default `steer` merges it into the running turn.
+- Page session messages with the opaque `cursor` while observing, so a job still finishes when its turn spans more than the server's page size.
+- End the observed turn at its idle marker instead of the next user message. A steered follow-up no longer truncates the turn, and the merged turn's idle marker completes the original job.
+- `opencode_ask` and `opencode_reply` no longer present a partial answer as final when the wait deadline expires: the result is flagged `timedOut`, marked as an error, and carries a `TIMEOUT` note with the session to resume. Failures of the wait endpoint itself now surface instead of being swallowed.
+- Read pending job inputs from the per-session `GET /api/session/{id}/form` and `GET /api/session/{id}/permission` routes instead of the location-scoped lists, which only cover the server's current directory.
+
 ## [4.0.0] - 2026-10-22
 
 ### Breaking changes

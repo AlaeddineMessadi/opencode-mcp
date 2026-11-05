@@ -15,10 +15,10 @@ afterEach(async () => { vi.restoreAllMocks(); await rm(root, { recursive: true, 
 const SID = "ses_fixture";
 
 /**
- * In-memory OpenCode 2.x backend. Shapes follow the 2.1.2 OpenAPI spec after
+ * In-memory OpenCode 2.x backend. Shapes follow the 2.x OpenAPI spec after
  * the client has unwrapped the `{ data }` envelope: flat messages tagged by
  * `type` (user / assistant / idle), GET /api/session/active keyed by session,
- * location-scoped GET /api/form and GET /api/permission/request lists.
+ * per-session GET /api/session/{id}/form and /api/session/{id}/permission lists.
  */
 function backend() {
   let running = false;
@@ -33,18 +33,22 @@ function backend() {
     if (path === `/api/session/${SID}`) return { id: SID, title: "Fixture", time: { created: 1, updated: 2 }, location: { directory: "/remote/project" } };
     // The real API returns newest-first.
     if (path === `/api/session/${SID}/message`) return [...messages].reverse();
-    if (path === "/api/form") return forms;
-    if (path === "/api/permission/request") return permissions;
+    if (path === `/api/session/${SID}/form`) return forms;
+    if (path === `/api/session/${SID}/permission`) return permissions;
     throw new Error(`Unexpected GET ${path}`);
   });
+  // The real client pages with `{data, cursor}` envelopes; this fixture serves
+  // the whole newest-first history as one page without a follow-up cursor.
+  const getWithCursor = vi.fn(async (path: string, ...args: any[]) => ({ data: await get(path, ...args) }));
   const post = vi.fn(async (path: string, body?: any, ..._args: any[]) => {
     if (path === "/api/session") return { id: SID, title: body?.title, time: { created: tick(), updated: clock } };
+    if (path === `/api/session/${SID}/agent`) return undefined;
     if (path === `/api/session/${SID}/model`) return undefined;
     if (path === `/api/session/${SID}/prompt`) {
       const id = body.id ?? `msg_user${++counter}`;
       const created = tick();
       messages.push({ id, type: "user", text: body.text, time: { created } });
-      return { id, sessionID: SID, type: "user", time: { created }, payload: { text: body.text }, delivery: "queue" };
+      return { id, sessionID: SID, type: "user", time: { created }, payload: { text: body.text }, delivery: body.delivery ?? "steer" };
     }
     if (path === `/api/session/${SID}/form/frm_1/reply`) { forms = []; return undefined; }
     if (path === `/api/session/${SID}/permission/per_1/reply`) { permissions = []; return undefined; }
@@ -58,9 +62,9 @@ function backend() {
     if (path === `/api/session/${SID}/form/frm_1`) { forms = []; return undefined; }
     throw new Error(`Unexpected DELETE ${path}`);
   });
-  const client = { getBaseUrl: () => "http://fixture:4096", get, post, delete: del } as unknown as OpenCodeClient;
+  const client = { getBaseUrl: () => "http://fixture:4096", get, getWithCursor, post, delete: del } as unknown as OpenCodeClient;
   return {
-    client, get, post, delete: del,
+    client, get, getWithCursor, post, delete: del,
     setRunning: (next: boolean) => { running = next; },
     setMessages: (next: any[]) => { messages = next; },
     setForms: (next: any[]) => { forms = next; },
@@ -198,11 +202,26 @@ describe("v2 dispatch requests", () => {
       model: { providerID: "provider", modelID: "model" }, variant: "fast",
     });
     expect(fixture.post.mock.calls[0]).toEqual(["/api/session", {
-      title: "Fixture task", model: { id: "model", providerID: "provider", variant: "fast" }, location: { directory: "/remote/project" },
+      title: "Fixture task", agent: "build", model: { id: "model", providerID: "provider", variant: "fast" }, location: { directory: "/remote/project" },
     }, expect.objectContaining({ directory: "/remote/project" })]);
     expect(fixture.post.mock.calls[1][0]).toBe(`/api/session/${SID}/prompt`);
-    expect(fixture.post.mock.calls[1][1]).toEqual({ id: job.messageId, text: "Task", agent: "build" });
+    // 2.x prompts take no agent: it rides on session creation, and the prompt
+    // is queued as its own turn instead of steering a running one.
+    expect(fixture.post.mock.calls[1][1]).toEqual({ id: job.messageId, text: "Task", delivery: "queue" });
     expect(fixture.post).toHaveBeenCalledTimes(2);
+  });
+
+  it("switches an existing session's agent and model instead of sending them with the prompt", async () => {
+    const fixture = backend();
+    await new JobService(fixture.client, { storeRoot: null }).start({
+      prompt: "Task", sessionId: SID, agent: "plan", model: { providerID: "provider", modelID: "model" },
+    });
+    expect(fixture.post.mock.calls.map(([path]) => path)).toEqual([
+      `/api/session/${SID}/agent`, `/api/session/${SID}/model`, `/api/session/${SID}/prompt`,
+    ]);
+    expect(fixture.post.mock.calls[0][1]).toEqual({ agent: "plan" });
+    expect(fixture.post.mock.calls[1][1]).toEqual({ model: { id: "model", providerID: "provider" } });
+    expect(fixture.post.mock.calls[2][1]).toEqual({ id: expect.any(String), text: "Task", delivery: "queue" });
   });
 
   it("switches an existing session's model instead of sending a model with the prompt", async () => {
@@ -279,6 +298,55 @@ describe("turn-specific observations", () => {
     expect((await observeSession(fixture.client, SID)).status).toBe("accepted");
   });
 
+  it("cuts the turn at its idle marker instead of a steered follow-up prompt", async () => {
+    const fixture = backend();
+    fixture.setMessages([
+      user("msg_target", 1),
+      assistant("msg_first", 2, "First answer"),
+      // A steered prompt joins the running turn before it goes idle; the turn
+      // ends at the idle marker, not at that newer user message.
+      user("msg_steer", 3),
+      assistant("msg_merged", 4, "Merged answer"),
+      idle("msg_idle", 5),
+    ]);
+    const observed = await observeSession(fixture.client, SID, undefined, "msg_target");
+    expect(observed).toMatchObject({ status: "completed", messageId: "msg_target", result: { id: "msg_merged" } });
+    expect(observed.text).toContain("Merged answer");
+  });
+
+  it("pages through long histories with the cursor until the observed turn is complete", async () => {
+    const fixture = backend();
+    const messages = [
+      user("msg_target", 1),
+      assistant("msg_first", 2, "First answer"),
+      // More than 100 newer messages push the turn past the default page.
+      ...Array.from({ length: 120 }, (_, index) => assistant(`msg_noise${index}`, 3 + index)),
+      idle("msg_idle", 200),
+    ];
+    fixture.setMessages(messages);
+    const newest = [...messages].reverse();
+    const pageSize = 50;
+    const pages: Record<string, any[]> = {};
+    for (let index = 0; index * pageSize < newest.length; index++) {
+      pages[String(index + 1)] = newest.slice(index * pageSize, (index + 1) * pageSize);
+    }
+    const seen: string[] = [];
+    const passthrough = fixture.getWithCursor.getMockImplementation()!;
+    fixture.getWithCursor.mockImplementation(async (path: string, query?: Record<string, string>) => {
+      if (path !== `/api/session/${SID}/message`) return passthrough(path, query);
+      const index = query?.cursor ? Number(query.cursor) : 1;
+      seen.push(String(index));
+      return { data: pages[String(index)] ?? [], cursor: { next: pages[String(index + 1)] ? String(index + 1) : null } };
+    });
+    const observed = await observeSession(fixture.client, SID, undefined, "msg_target");
+    expect(observed.status).toBe("completed");
+    // The final assistant message of the turn is the newest noise message.
+    expect(observed.result).toMatchObject({ id: "msg_noise119" });
+    expect(observed.text).toContain("Done");
+    // Pages 1 and 2 hold only newer messages; page 3 reaches the target.
+    expect(seen).toEqual(["1", "2", "3"]);
+  });
+
   it.each([
     ["failed", "failed", { error: { type: "ProviderAuthError", message: "fixture typed failure" } }],
     ["interrupted", "cancelled", {}],
@@ -344,21 +412,21 @@ describe("turn-specific observations", () => {
     expect(result.status).toBe("input_required");
     expect(result.inputs?.map((input) => [input.kind, input.id])).toEqual([["question", "frm_1"], ["permission", "per_1"]]);
     expect(result.inputs?.[0]).toMatchObject({ fields: [{ key: "color" }] });
-    // Pending lists are location-scoped.
-    expect(fixture.get).toHaveBeenCalledWith("/api/form", undefined, "/remote/project", expect.anything());
-    expect(fixture.get).toHaveBeenCalledWith("/api/permission/request", undefined, "/remote/project", expect.anything());
+    // Pending inputs are read from the per-session routes.
+    expect(fixture.get).toHaveBeenCalledWith(`/api/session/${SID}/form`, undefined, "/remote/project", expect.anything());
+    expect(fixture.get).toHaveBeenCalledWith(`/api/session/${SID}/permission`, undefined, "/remote/project", expect.anything());
   });
 
   it("accepts unsupported pending endpoints only for HTTP 404", async () => {
     const fixture = backend();
     const original = fixture.get.getMockImplementation()!;
     fixture.get.mockImplementation(async (path, ...args) => {
-      if (path === "/api/form" || path === "/api/permission/request") throw new OpenCodeError("unsupported", 404, "GET", path, "");
+      if (path === `/api/session/${SID}/form` || path === `/api/session/${SID}/permission`) throw new OpenCodeError("unsupported", 404, "GET", path, "");
       return original(path, ...args);
     });
     expect((await observeSession(fixture.client, SID)).status).toBe("accepted");
     fixture.get.mockImplementation(async (path, ...args) => {
-      if (path === "/api/form") throw new OpenCodeError("unauthorized", 401, "GET", path, "");
+      if (path === `/api/session/${SID}/form`) throw new OpenCodeError("unauthorized", 401, "GET", path, "");
       return original(path, ...args);
     });
     await expect(observeSession(fixture.client, SID)).rejects.toMatchObject({ status: 401 });
@@ -517,16 +585,18 @@ it("does not surface a newer turn's approval as input for an older job", async (
   const result = await observeSession(fixture.client, SID, undefined, "msg_old");
   expect(result.status).toBe("unknown");
   expect(result.inputs).toEqual([]);
-  expect(fixture.get).not.toHaveBeenCalledWith("/api/permission/request", expect.anything(), expect.anything(), expect.anything());
+  expect(fixture.get).not.toHaveBeenCalledWith(`/api/session/${SID}/permission`, expect.anything(), expect.anything(), expect.anything());
 });
 
-it("does not attribute a newer turn's completion to an older, unfinished job", async () => {
+it("attributes a steered follow-up's merged completion to the unfinished turn", async () => {
   const fixture = backend();
-  // The old turn never reached its own idle marker before the newer turn began.
+  // With queued delivery a second user message can only join the running
+  // turn by steering it: both prompts then share one merged turn closed by
+  // one idle marker, which completes the job for the original prompt too.
   fixture.setMessages([user("msg_old", 1), user("msg_new", 2), assistant("msg_new_answer", 3, "New result"), idle("msg_new_idle", 4)]);
   const result = await observeSession(fixture.client, SID, undefined, "msg_old");
-  expect(result.status).not.toBe("completed");
-  expect(result.text ?? "").not.toContain("New result");
+  expect(result.status).toBe("completed");
+  expect(result.text).toContain("New result");
 });
 
 it("recognizes completed older turns even while a newer turn is running", async () => {

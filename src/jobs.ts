@@ -117,10 +117,15 @@ export function createMessageId(): string {
 }
 
 async function pendingInputs(client: OpenCodeClient, sessionId: string, directory: string | undefined, options: RequestOptions): Promise<PendingInput[]> {
-  // OpenCode 2.x: pending questions are forms (GET /api/form) and pending
-  // permissions are requests (GET /api/permission/request); both are
-  // location-scoped lists that must be filtered to this session.
-  const [forms, permissions] = await Promise.all((["/api/form", "/api/permission/request"] as const).map(async (path) => {
+  // OpenCode 2.x: pending questions are forms and pending permissions are
+  // requests, listed per session (GET /api/session/{id}/form and
+  // /api/session/{id}/permission). The location-scoped /api/form and
+  // /api/permission/request lists only cover the server's current directory
+  // and would miss inputs of sessions elsewhere.
+  const [forms, permissions] = await Promise.all(([
+    `/api/session/${segment(sessionId)}/form`,
+    `/api/session/${segment(sessionId)}/permission`,
+  ] as const).map(async (path) => {
     try {
       const response = await client.get<unknown>(path, undefined, directory, options);
       if (!Array.isArray(response)) throw new Error(`Invalid ${path} list response`);
@@ -132,24 +137,52 @@ async function pendingInputs(client: OpenCodeClient, sessionId: string, director
   }));
   const inputs: PendingInput[] = [];
   for (const form of forms) {
-    if (form?.sessionID === sessionId && typeof form.id === "string") inputs.push({ ...form, kind: "question" } as PendingInput);
+    if (form?.sessionID !== undefined && form.sessionID !== sessionId) continue;
+    if (typeof form.id === "string" && form.id) inputs.push({ ...form, sessionID: sessionId, kind: "question" } as PendingInput);
   }
   for (const permission of permissions) {
-    if (permission?.sessionID === sessionId && typeof permission.id === "string") inputs.push({ ...permission, kind: "permission" } as PendingInput);
+    if (permission?.sessionID !== undefined && permission.sessionID !== sessionId) continue;
+    if (typeof permission.id === "string" && permission.id) inputs.push({ ...permission, sessionID: sessionId, kind: "permission" } as PendingInput);
   }
   return inputs;
 }
 
 /**
- * Read a session's messages in ascending creation order.
- * OpenCode 2.x returns newest-first; sorting normalizes either order.
+ * Read a session's messages in ascending creation order, paging with the
+ * opaque cursor until the observed turn is complete. Pages arrive newest
+ * first; once a page contains the target user message (or, without one, the
+ * newest user message) every older page is irrelevant to that turn.
  */
-async function readTurnMessages(
-  client: OpenCodeClient, sessionId: string, directory: string | undefined, request: { signal?: AbortSignal; deadline?: number }, limit = "100",
+export async function readSessionMessages(
+  client: OpenCodeClient, sessionId: string, directory: string | undefined,
+  request: { signal?: AbortSignal; deadline?: number },
+  opts: { targetId?: string; limit?: number; maxPages?: number } = {},
 ): Promise<any[]> {
-  const response = await client.get<unknown>(`/api/session/${segment(sessionId)}/message`, { limit }, directory, request);
-  if (!Array.isArray(response)) throw new Error("Invalid session message response");
-  return [...response].sort((a: any, b: any) =>
+  const limit = String(opts.limit ?? 100);
+  const maxPages = opts.maxPages ?? 60;
+  const messages: any[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < maxPages; page++) {
+    const response: any = await client.getWithCursor<unknown>(
+      `/api/session/${segment(sessionId)}/message`,
+      cursor ? { limit, cursor } : { limit },
+      directory,
+      request,
+    );
+    // Fixtures may return a bare (already-unwrapped) array; the live API
+    // returns `{data, cursor}`. Both describe one newest-first page.
+    const rows = Array.isArray(response) ? response : Array.isArray(response?.data) ? response.data : null;
+    if (!rows) throw new Error("Invalid session message response");
+    messages.push(...rows);
+    const reached = opts.targetId
+      ? rows.some((message: any) => message?.id === opts.targetId)
+      : rows.some((message: any) => message?.type === "user");
+    if (reached) break;
+    const next = Array.isArray(response) ? undefined : response?.cursor?.next;
+    cursor = typeof next === "string" && next ? next : undefined;
+    if (!cursor || rows.length === 0) break;
+  }
+  return messages.sort((a: any, b: any) =>
     (a?.time?.created ?? 0) - (b?.time?.created ?? 0) || String(a?.id ?? "").localeCompare(String(b?.id ?? "")));
 }
 
@@ -165,19 +198,20 @@ export async function observeSession(
     const [active, session, messages] = await Promise.all([
       client.get<Record<string, any>>("/api/session/active", undefined, directory, request).catch(() => ({}) as Record<string, any>),
       client.get<any>(`/api/session/${segment(sessionId)}`, undefined, directory, request),
-      readTurnMessages(client, sessionId, directory, request),
+      readSessionMessages(client, sessionId, directory, request, { targetId: messageId }),
     ]);
     const latestUser = messages.filter((message: any) => message?.type === "user").at(-1);
     const target = messageId ?? latestUser?.id;
     const snapshot: JobSnapshot = { sessionId, directory, messageId: target, status: "accepted", session };
     const targetIndex = messages.findIndex((message: any) => message?.id === target);
     // The turn is everything after our user message, up to and including the
-    // idle marker that closes it: user → assistant* → idle. A newer user
-    // message ends the slice, so a finished older turn is still recognised.
+    // idle marker that closes it: user → assistant* → idle. The boundary is
+    // the idle marker, not the next user message: a steered prompt can join
+    // the running turn, while queued prompts only start after the marker.
     const rest = targetIndex >= 0 ? messages.slice(targetIndex + 1) : [];
-    const nextUser = rest.findIndex((message: any) => message?.type === "user");
-    const turn = nextUser >= 0 ? rest.slice(0, nextUser) : rest;
-    const idleMarker = turn.find((message: any) => message?.type === "idle");
+    const idleIndex = rest.findIndex((message: any) => message?.type === "idle");
+    const turn = idleIndex >= 0 ? rest.slice(0, idleIndex + 1) : rest;
+    const idleMarker = idleIndex >= 0 ? rest[idleIndex] : undefined;
     // A session can contain another active turn. Never offer its forms or
     // permissions as inputs for an older job, even if its result is unavailable.
     if (!idleMarker && target && latestUser && latestUser.id !== target) {
@@ -372,24 +406,29 @@ export class JobService {
             ? { id: args.model.modelID, providerID: args.model.providerID, ...(args.variant ? { variant: args.variant } : {}) }
             : undefined;
           if (!job.sessionId) {
-            // OpenCode 2.x: session creation takes the model and location in the
-            // body; the x-opencode-directory header does not scope POST /api/session.
+            // OpenCode 2.x: session creation takes the agent, model and location
+            // in the body; the x-opencode-directory header does not scope POST /api/session.
             const session = await this.client.post<{ id: string }>("/api/session", {
               title: args.title ?? "MCP delegated task",
+              ...(args.agent ? { agent: args.agent } : {}),
               ...(model ? { model } : {}),
               ...(directory ? { location: { directory } } : {}),
             }, request);
             if (typeof session?.id !== "string" || !session.id) throw new Error("OpenCode returned no session ID");
             job.sessionId = session.id;
             await this.save(job);
-          } else if (model) {
-            // v2 prompts no longer accept a model; switch the session instead.
-            await this.client.post(`/api/session/${segment(job.sessionId)}/model`, { model }, request);
+          } else {
+            // v2 prompts no longer accept an agent or model; switch the
+            // session before prompting instead.
+            if (args.agent) await this.client.post(`/api/session/${segment(job.sessionId)}/agent`, { agent: args.agent }, request);
+            if (model) await this.client.post(`/api/session/${segment(job.sessionId)}/model`, { model }, request);
           }
           // v2 prompts return immediately with the queued user message; the
           // pre-assigned id lets observeSession attribute the turn later.
+          // delivery "queue" keeps the prompt a separate turn: the default
+          // "steer" would merge it into a still-running turn.
           await this.client.post(`/api/session/${segment(job.sessionId)}/prompt`, {
-            id: job.messageId, text: args.prompt, ...(args.agent ? { agent: args.agent } : {}),
+            id: job.messageId, text: args.prompt, delivery: "queue",
           }, request);
           job.status = "accepted";
         } catch (error) {
@@ -439,10 +478,8 @@ export class JobService {
       if (terminal(job.status)) return publicSnapshot(job);
       if (!job.sessionId) throw new Error("No known session to cancel");
       // OpenCode 2.x's interrupt is session-wide: refuse to abort a newer turn.
-      const messages = await this.client.get<any[]>(`/api/session/${segment(job.sessionId)}/message`, { limit: "100" }, job.directory, options);
-      const users = messages.filter((message) => message?.type === "user")
-        .sort((a, b) => (a.time?.created ?? 0) - (b.time?.created ?? 0) || String(a.id).localeCompare(String(b.id)));
-      const newest = users.at(-1);
+      const messages = await readSessionMessages(this.client, job.sessionId, job.directory, options);
+      const newest = messages.filter((message) => message?.type === "user").at(-1);
       if (newest && newest.id !== job.messageId) throw new Error("A newer turn owns this session; refusing to abort unrelated work");
       if (job.cancelRequested) return publicSnapshot(job);
       job.cancelRequested = true;

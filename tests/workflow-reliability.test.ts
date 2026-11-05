@@ -29,8 +29,8 @@ function setup() {
       if (path === "/api/session/active") return state.running ? { ses_test: { type: "running" } } : {};
       // The real API lists messages newest-first.
       if (path.endsWith("/message")) return [...state.messages].reverse();
-      if (path === "/api/form") return state.forms;
-      if (path === "/api/permission/request") return state.permissions;
+      if (path === "/api/session/ses_test/form") return state.forms;
+      if (path === "/api/session/ses_test/permission") return state.permissions;
       if (path === "/api/model") return [
         { id: "first", modelID: "first", providerID: "test", enabled: true },
         { id: "preferred", modelID: "preferred", providerID: "test", enabled: true },
@@ -39,6 +39,8 @@ function setup() {
       if (path === "/api/model/default") return { id: "preferred", modelID: "preferred", providerID: "test" };
       return state.session;
     }),
+    // The paged message reader goes through getWithCursor; delegate to get.
+    getWithCursor: vi.fn(async (path: string, ...args: any[]): Promise<any> => ({ data: await client.get(path, ...args) })),
     post: vi.fn(async (path: string, body?: any, ..._args: any[]): Promise<any> => {
       if (path === "/api/session") return { ...state.session };
       if (path.endsWith("/prompt")) {
@@ -197,8 +199,9 @@ describe("synchronous workflow contracts", () => {
     const paths = client.post.mock.calls.map(([path]) => path);
     expect(paths).toEqual(["/api/session", "/api/session/ses_test/prompt", "/api/experimental/session/ses_test/wait"]);
     expect(client.post.mock.calls[0][1]).toMatchObject({ location: { directory: "/remote/project" } });
-    // v2 prompts are plain text: no prompt-level output format or model.
-    expect(client.post.mock.calls[1][1]).toEqual({ text: "Fix validation" });
+    // v2 prompts are plain text queued as their own turn: no prompt-level
+    // output format, model or agent.
+    expect(client.post.mock.calls[1][1]).toEqual({ text: "Fix validation", delivery: "queue" });
   });
 
   it("marks a synchronous answer failed when its run's idle marker failed", async () => {

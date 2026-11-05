@@ -13,7 +13,7 @@ import { registerProviderTools } from "../src/tools/provider.js";
 // ─── Mock client factory ─────────────────────────────────────────────────
 
 function createMockClient(overrides: Record<string, unknown> = {}) {
-  return {
+  const client: Record<string, unknown> = {
     get: vi.fn().mockResolvedValue({}),
     post: vi.fn().mockResolvedValue({}),
     patch: vi.fn().mockResolvedValue({}),
@@ -21,8 +21,17 @@ function createMockClient(overrides: Record<string, unknown> = {}) {
     delete: vi.fn().mockResolvedValue(undefined),
     subscribeSSE: vi.fn(),
     getBaseUrl: vi.fn().mockReturnValue("http://localhost:4096"),
-    ...overrides,
-  } as unknown as OpenCodeClient;
+  };
+  // The paged message reader goes through getWithCursor; delegate to get so
+  // per-path stubs keep serving both entry points.
+  client.getWithCursor = vi.fn(async (path: string, ...args: unknown[]) => ({ data: await (client.get as any)(path, ...args) }));
+  Object.assign(client, overrides);
+  if (!("getWithCursor" in overrides)) {
+    // Overriding get must keep the delegation honest.
+    const overridden = client.get as any;
+    (client.getWithCursor as any).mockImplementation(async (path: string, ...args: unknown[]) => ({ data: await overridden(path, ...args) }));
+  }
+  return client as unknown as OpenCodeClient;
 }
 
 // ─── Tool registration capture ───────────────────────────────────────────
@@ -414,9 +423,11 @@ describe("Tool handlers", () => {
 
     it("includes agent when set", async () => {
       await handler({ prompt: "test", agent: "build" });
-      const [path, body] = (mockClient.post as ReturnType<typeof vi.fn>).mock.calls[1];
-      expect(path).toBe("/api/session/ses_1/prompt");
-      expect(body).toEqual({ text: "test", agent: "build" });
+      const calls = (mockClient.post as ReturnType<typeof vi.fn>).mock.calls;
+      // v2: the agent rides on session creation; prompts never carry it.
+      expect(calls[0][0]).toBe("/api/session");
+      expect(calls[0][1].agent).toBe("build");
+      expect(calls[1]).toEqual(["/api/session/ses_1/prompt", { text: "test", delivery: "queue" }, expect.anything()]);
     });
 
     it("returns error on failure", async () => {
@@ -468,6 +479,58 @@ describe("Tool handlers", () => {
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain("WARNING");
       expect(result.content[0].text).toContain("Invalid API key");
+    });
+
+    it("marks a timed-out ask as a partial answer instead of a final one", async () => {
+      vi.useFakeTimers();
+      try {
+        const mockClient = promptFlowClient({
+          sessionId: "s1",
+          // The turn produced an assistant message but never its idle marker.
+          turn: [userMessage("msg_user"), assistantMessage("msg_asst", [textPart("Half an answer")])],
+        });
+        const post = mockClient.post as ReturnType<typeof vi.fn>;
+        const original = post.getMockImplementation()!;
+        post.mockImplementation((path: string, body?: unknown, opts?: { signal?: AbortSignal }) => {
+          // The real transport rejects in-flight requests when the deadline
+          // aborts; emulate that so the stalled wait is bounded.
+          if (path.endsWith("/wait")) {
+            return new Promise((_resolve, reject) => {
+              const signal = opts?.signal;
+              if (signal?.aborted) return reject(signal.reason ?? new Error("aborted"));
+              signal?.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
+            });
+          }
+          return original(path, body, opts);
+        });
+        const askHandler = handlersFor(registerWorkflowTools, mockClient).get("opencode_ask")!;
+        const pending = askHandler({ prompt: "test" });
+        await vi.advanceTimersByTimeAsync(600_000);
+        const result = await pending;
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent.timedOut).toBe(true);
+        expect(result.content[0].text).toContain("TIMEOUT");
+        expect(result.content[0].text).toContain("partial answer");
+        // The partial state stays visible with a resumable handle.
+        expect(result.content[0].text).toContain("Half an answer");
+        expect(result.content[0].text).toContain('opencode_wait({sessionId: "s1"})');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("surfaces wait endpoint failures instead of returning partial answers", async () => {
+      const mockClient = promptFlowClient({ sessionId: "s1" });
+      const post = mockClient.post as ReturnType<typeof vi.fn>;
+      const original = post.getMockImplementation()!;
+      post.mockImplementation(async (path: string, ...args: unknown[]) => {
+        if (path.endsWith("/wait")) throw new Error("wait endpoint failed");
+        return original(path, ...args);
+      });
+      const askHandler = handlersFor(registerWorkflowTools, mockClient).get("opencode_ask")!;
+      const result = await askHandler({ prompt: "test" });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("wait endpoint failed");
     });
 
     it("ignores messages from earlier turns", async () => {
@@ -531,7 +594,7 @@ describe("Tool handlers", () => {
       expect(calls[0][0]).toBe("/api/session/s1/model");
       expect(calls[0][1]).toEqual({ model: { id: "gpt-5.4", providerID: "openai", variant: "low" } });
       expect(calls[1][0]).toBe("/api/session/s1/prompt");
-      expect(calls[1][1]).toEqual({ text: "follow up" });
+      expect(calls[1][1]).toEqual({ text: "follow up", delivery: "queue" });
     });
 
     it("applies a variant to the session's current model when no model is given", async () => {
@@ -1034,7 +1097,7 @@ describe("Tool handlers", () => {
       // Prompt and wait are scoped with the x-opencode-directory header.
       expect(postMock.mock.calls[1][2]).toEqual({ directory: "/srv/web-app" });
       expect(postMock.mock.calls[2][2]).toEqual(expect.objectContaining({ directory: "/srv/web-app" }));
-      expect(mockClient.get).toHaveBeenCalledWith("/api/session/s1/message", { limit: "100" }, "/srv/web-app", {});
+      expect(mockClient.getWithCursor).toHaveBeenCalledWith("/api/session/s1/message", { limit: "100" }, "/srv/web-app", {});
     });
 
     it("passes undefined directory when not provided", async () => {
@@ -1103,8 +1166,8 @@ describe("Tool handlers", () => {
       const mockClient = promptFlowClient({
         sessionId: "s1",
         turn: [
-          userMessage("msg_old"),
-          idleMessage("msg_old_idle", "failed", T0 + 50, { type: "ProviderAuthError", message: "Invalid API key" }),
+          userMessage("msg_old", undefined, T0 - 200),
+          idleMessage("msg_old_idle", "failed", T0 - 100, { type: "ProviderAuthError", message: "Invalid API key" }),
           userMessage("msg_user"),
           assistantMessage("msg_asst", [textPart("Here is the answer")]),
           idleMessage("msg_idle"),
@@ -1134,7 +1197,7 @@ describe("Tool handlers", () => {
         { directory: undefined },
       ]);
       expect(calls[1][0]).toBe("/api/session/s1/prompt");
-      expect(calls[1][1]).toEqual({ text: "hello" });
+      expect(calls[1][1]).toEqual({ text: "hello", delivery: "queue" });
     });
 
     it("returns 'Empty response.' when formatted output is empty string", async () => {
@@ -1586,8 +1649,8 @@ describe("Tool handlers", () => {
           "/api/session/active": active,
           "/api/session/s1": sessionInfo("s1"),
           "/api/session/s1/message": newestFirst(messages),
-          "/api/form": [],
-          "/api/permission/request": [],
+          "/api/session/s1/form": [],
+          "/api/session/s1/permission": [],
         }),
       });
     }
@@ -1648,8 +1711,8 @@ describe("Tool handlers", () => {
           "/api/session/active": { s1: { type: "running" } },
           "/api/session/s1": sessionInfo("s1"),
           "/api/session/s1/message": newestFirst([userMessage("m0")]),
-          "/api/form": [{ id: "frm_1", sessionID: "s1", title: "Pick one", fields: [] }, { id: "frm_2", sessionID: "other", fields: [] }],
-          "/api/permission/request": [],
+          "/api/session/s1/form": [{ id: "frm_1", sessionID: "s1", title: "Pick one", fields: [] }, { id: "frm_2", sessionID: "other", fields: [] }],
+          "/api/session/s1/permission": [],
         }),
       });
       const handler = handlersFor(registerWorkflowTools, mockClient).get("opencode_wait")!;
@@ -1695,7 +1758,7 @@ describe("Tool handlers", () => {
             }
             return newestFirst(turn);
           }
-          if (path === "/api/form" || path === "/api/permission/request") return [];
+          if (path === "/api/session/ses-run-1/form" || path === "/api/session/ses-run-1/permission") return [];
           throw new Error(`unexpected GET ${path}`);
         }),
       });
@@ -1829,8 +1892,8 @@ describe("Tool handlers", () => {
           "/api/session/active": active,
           [`/api/session/${sessionId}`]: sessionInfo(sessionId, { title }),
           [`/api/session/${sessionId}/message`]: newestFirst(messages),
-          "/api/form": [],
-          "/api/permission/request": [],
+          [`/api/session/${sessionId}/form`]: [],
+          [`/api/session/${sessionId}/permission`]: [],
         }),
       });
     }
@@ -2031,15 +2094,17 @@ describe("Issue #20: asynchronous workflow dispatch", () => {
     expect(result.isError).toBeUndefined();
     expect(result.content[0].text).toContain(name === "opencode_run" ? "still running" : "Task dispatched");
     expect(result.content[0].text).toContain("async-session");
-    // The session is created with its model and location in the body.
+    // The session is created with its agent, model and location in the body.
     expect(client.post).toHaveBeenCalledWith("/api/session", {
       title: "MCP delegated task",
+      agent: "build",
       model: { id: "model", providerID: "test", variant: "high" },
       location: { directory: "/tmp" },
     }, expect.objectContaining({ directory: "/tmp" }));
-    // v2 prompts are queued and return immediately; no wait endpoint is used.
+    // v2 prompts take no agent; they are queued as their own turn and return
+    // immediately; no wait endpoint is used.
     expect(client.post).toHaveBeenLastCalledWith("/api/session/async-session/prompt", {
-      id: expect.stringMatching(/^msg_/), text: "Long task", agent: "build",
+      id: expect.stringMatching(/^msg_/), text: "Long task", delivery: "queue",
     }, expect.objectContaining({ directory: "/tmp", signal: expect.any(AbortSignal), deadline: expect.any(Number) }));
   });
 
@@ -2059,7 +2124,7 @@ describe("Issue #14: remote project directories", () => {
     const { tools, client } = captureTools(registerWorkflowTools);
     const directory = "/remote-only/project-issue-14";
     vi.mocked(client.get).mockImplementation(async (path) =>
-      path === "/api/agent" || path === "/api/form" || path === "/api/permission/request" || path.endsWith("/message") ? [] : {});
+      path === "/api/agent" || path.endsWith("/message") || path.endsWith("/form") || path.endsWith("/permission") ? [] : {});
     const result = await tools.get(name)!.handler({ directory, sessionId: "remote-session" });
     expect(result.isError).toBeUndefined();
     expect(vi.mocked(client.get).mock.calls.some(call => call[2] === directory)).toBe(true);

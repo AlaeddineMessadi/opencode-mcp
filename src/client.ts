@@ -156,7 +156,7 @@ export class OpenCodeClient {
   private async request<T = unknown>(
     method: string,
     path: string,
-    opts: RequestOptions & { query?: Record<string, string>; body?: unknown; directory?: string } = {},
+    opts: RequestOptions & { query?: Record<string, string>; body?: unknown; directory?: string; envelope?: boolean } = {},
   ): Promise<T> {
     // Validate before submission. A malformed local argument cannot be an
     // ambiguous remote mutation and must never trigger retries.
@@ -193,7 +193,7 @@ export class OpenCodeClient {
             throw res.error instanceof Error ? res.error : new Error(String(res.error));
           }
           this.reconnectAttempts = 0;
-          return unwrapV2Envelope<T>(path, res.data as T);
+          return opts.envelope ? (res.data as T) : unwrapV2Envelope<T>(path, res.data as T);
         } catch (e) {
           // Writes may already have been accepted. No generic HTTP status,
           // disconnect or timeout proves it is safe to send them a second time.
@@ -242,6 +242,21 @@ export class OpenCodeClient {
 
   async get<T = unknown>(path: string, query?: Record<string, string>, directory?: string, options?: RequestOptions): Promise<T> {
     return this.request<T>("GET", path, { ...options, query, directory });
+  }
+
+  /**
+   * GET that keeps the 2.x pagination envelope: returns the inner `data`
+   * payload together with the opaque `cursor` (`{previous, next}`) needed to
+   * request further pages.
+   */
+  async getWithCursor<T = unknown>(
+    path: string, query?: Record<string, string>, directory?: string, options?: RequestOptions,
+  ): Promise<{ data: T; cursor?: { previous?: string | null; next?: string | null } }> {
+    const body = await this.request<unknown>("GET", path, { ...options, query, directory, envelope: true });
+    if (body === null || typeof body !== "object" || Array.isArray(body)) return { data: body as T };
+    const record = body as { data?: unknown; cursor?: { previous?: string | null; next?: string | null } };
+    if (Array.isArray(record.data)) return { data: record.data as T, cursor: record.cursor };
+    return { data: body as T };
   }
 
   async post<T = unknown>(path: string, body?: unknown, opts?: RequestOptions & { directory?: string }): Promise<T> {

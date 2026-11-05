@@ -21,7 +21,10 @@ function capture() {
       resources.set(name, { uri, handler });
     },
   } as unknown as McpServer;
-  const client = { get: vi.fn(), post: vi.fn(), patch: vi.fn(), put: vi.fn(), delete: vi.fn() };
+  const client = { get: vi.fn(), getWithCursor: vi.fn(), post: vi.fn(), patch: vi.fn(), put: vi.fn(), delete: vi.fn() };
+  // The paged reader goes through getWithCursor; delegate to get so per-call
+  // stubs keep serving both entry points.
+  client.getWithCursor.mockImplementation(async (path: string, ...args: any[]) => ({ data: await client.get(path, ...args) }));
   for (const register of [registerConfigTools, registerFileTools, registerProviderTools, registerMessageTools, registerSessionTools]) {
     register(server, client as unknown as OpenCodeClient);
   }
@@ -176,7 +179,7 @@ describe("machine-readable response contracts", () => {
     const asynchronous = await call("opencode_message_send_async", { sessionId: "ses_example", text: "Test" });
     expect(client.post.mock.lastCall?.[0]).toBe("/api/session/ses_example/prompt");
     expect(asynchronous.structuredContent.data.messageId).toMatch(/^msg_[a-f0-9]{26}$/);
-    expect(client.post.mock.lastCall?.[1]).toEqual({ id: asynchronous.structuredContent.data.messageId, text: "Test" });
+    expect(client.post.mock.lastCall?.[1]).toEqual({ id: asynchronous.structuredContent.data.messageId, text: "Test", delivery: "queue" });
     // OpenCode 2.x has no prompt-level output format.
     for (const name of ["opencode_message_send", "opencode_message_send_async", "opencode_shell_execute"]) {
       expect(tools.get(name)!.schema).not.toHaveProperty("format");
@@ -191,7 +194,7 @@ describe("machine-readable response contracts", () => {
       idle("msg_i1", 3, "succeeded"), assistant("msg_a1", 2, "Old answer"), user("msg_old", 1)]);
     const result = await call("opencode_message_send", { sessionId: "ses_example", text: "Test" });
     expect(client.post.mock.calls.map(([path, body]) => [path, body])).toEqual([
-      ["/api/session/ses_example/prompt", { text: "Test" }],
+      ["/api/session/ses_example/prompt", { text: "Test", delivery: "queue" }],
       ["/api/experimental/session/ses_example/wait", undefined],
     ]);
     expect(result.isError).toBeUndefined();

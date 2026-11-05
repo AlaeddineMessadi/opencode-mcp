@@ -76,6 +76,18 @@ beforeEach(async () => {
     const parts = path.split("/");
     const session = parts[1] === "api" && parts[2] === "session" ? sessions.get(parts[3]) : undefined;
     if (!session) { json({ _tag: "SessionNotFoundError", message: "unknown fixture route" }, 404); return; }
+    if (parts[4] === "permission" && parts.length === 5 && req.method === "GET") {
+      // Per-session pending permission requests.
+      const pending = session.prompt === "ask permission" && !session.complete
+        ? [{ id: `per_${session.id}`, sessionID: session.id, action: "edit", resources: ["src/fixture.ts"], save: [], metadata: {} }]
+        : [];
+      json({ data: pending });
+      return;
+    }
+    if (parts[4] === "form" && parts.length === 5 && req.method === "GET") {
+      json({ data: [] });
+      return;
+    }
     if (parts[4] === "permission" && parts[6] === "reply" && req.method === "POST") {
       if (body.decision !== "once") { json({ _tag: "InvalidRequestError", message: "unexpected decision" }, 400); return; }
       replies++; session.complete = true; session.state = "idle";
