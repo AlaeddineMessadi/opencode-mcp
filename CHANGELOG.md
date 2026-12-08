@@ -18,6 +18,12 @@ Review fixes for the OpenCode 2.x port; request shapes verified against a live O
 - `opencode_ask` and `opencode_reply` no longer present a partial answer as final when the wait deadline expires: the result is flagged `timedOut`, marked as an error, and carries a `TIMEOUT` note with the session to resume. Failures of the wait endpoint itself now surface instead of being swallowed.
 - Read pending job inputs from the per-session `GET /api/session/{id}/form` and `GET /api/session/{id}/permission` routes instead of the location-scoped lists, which only cover the server's current directory.
 - Windows smoke runs: `scripts/mcp-smoke-test.mjs` silently exited 0 without running anything when the direct-invocation path check mismatched (drive junctions, substituted or differently-spelled paths); it now compares real paths, so the checks actually execute. Disposable-fixture cleanup no longer crashes a passing run on `EBUSY`: deletion retries through transient handle lag, and when a long-lived OpenCode server still holds a project-watcher handle on the fixture directory, the script warns with the path and keeps the exit code tied to the smoke results.
+- Auto-serve on Windows: spawn `opencode serve` through the shell so npm `.cmd` shims resolve (host and port are validated loopback values), and track the child from spawn so an early shutdown still kills it.
+- Auto-serve sets `OPENCODE_PASSWORD` as well as `OPENCODE_SERVER_PASSWORD` for the child, because OpenCode 2.x reads `OPENCODE_PASSWORD` first. External servers also accept `OPENCODE_PASSWORD`, and a non-default `OPENCODE_SERVER_USERNAME` logs a warning.
+- Strip a trailing `/api` from `OPENCODE_BASE_URL` (common with OpenChamber) instead of requesting `/api/api/info`.
+- `opencode_shell_execute` sends a generated id and returns it; `opencode_command_execute` reports that the command was submitted instead of returning an empty string.
+- A 401 from the OpenCode server now points at `OPENCODE_SERVER_PASSWORD` instead of provider API key tools.
+- Override `cross-spawn` to 7.1.2 or newer to clear the production audit advisories.
 
 ## [4.0.0] - 2026-10-22
 

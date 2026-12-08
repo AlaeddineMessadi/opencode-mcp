@@ -6,9 +6,9 @@ An OpenCode 2.x server must already be running unless automatic startup is expli
 
 | Variable | Default | Description |
 |---|---|---|
-| `OPENCODE_BASE_URL` | `http://127.0.0.1:4096` | OpenCode HTTP endpoint |
-| `OPENCODE_SERVER_USERNAME` | `opencode` | HTTP Basic authentication username |
-| `OPENCODE_SERVER_PASSWORD` | unset | HTTP Basic authentication password; must match the external server's password. Ignored for a server started with `OPENCODE_AUTO_SERVE` |
+| `OPENCODE_BASE_URL` | `http://127.0.0.1:4096` | OpenCode HTTP endpoint. Trailing slashes and one trailing `/api` are removed, so `https://host/api` works as `https://host` |
+| `OPENCODE_SERVER_USERNAME` | `opencode` | HTTP Basic authentication username. OpenCode 2.x always uses `opencode`; another value logs a warning |
+| `OPENCODE_SERVER_PASSWORD` | unset | HTTP Basic authentication password (`OPENCODE_PASSWORD` is the fallback); must match the external server's password. Ignored for a server started with `OPENCODE_AUTO_SERVE` |
 | `OPENCODE_SERVER_TOKEN` | unset | Bearer token sent as `Authorization: Bearer <token>`; replaces Basic auth |
 | `OPENCODE_OPENCHAMBER_PASSWORD` | unset | OpenChamber UI password, exchanged for a client token; see below |
 | `OPENCODE_OPENCHAMBER_URL` | origin of `OPENCODE_BASE_URL` | OpenChamber origin that serves `/auth/session` |
