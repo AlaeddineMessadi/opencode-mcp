@@ -43,6 +43,18 @@ function buildBasicAuthHeader(
   return "Basic " + Buffer.from(`${user}:${password}`).toString("base64");
 }
 
+/**
+ * Credentials for an external server. OpenCode 2.x also accepts the shorter
+ * OPENCODE_PASSWORD, and hardcodes the username `opencode`.
+ */
+export function resolveServerAuth(env: NodeJS.ProcessEnv = process.env): { username: string; password?: string } {
+  const username = env.OPENCODE_SERVER_USERNAME || "opencode";
+  if (username !== "opencode") {
+    console.error(`Warning: OPENCODE_SERVER_USERNAME is "${username}", but OpenCode 2.x always uses the username "opencode". Authentication may fail.`);
+  }
+  return { username, password: env.OPENCODE_SERVER_PASSWORD ?? env.OPENCODE_PASSWORD };
+}
+
 let managedServer: { proc: ChildProcess; url: string } | null = null;
 let shutdownRegistered = false;
 
@@ -187,7 +199,8 @@ export async function startServer(
   const password = randomBytes(24).toString("base64url");
   const proc = spawn("opencode", ["serve", `--hostname=${hostname}`, `--port=${port}`], {
     // Pin the username too: the child would otherwise inherit OPENCODE_SERVER_USERNAME.
-    env: { ...process.env, OPENCODE_SERVER_USERNAME: username, OPENCODE_SERVER_PASSWORD: password },
+    // OpenCode 2.x reads OPENCODE_PASSWORD before OPENCODE_SERVER_PASSWORD, so set both or an inherited one wins.
+    env: { ...process.env, OPENCODE_SERVER_USERNAME: username, OPENCODE_SERVER_PASSWORD: password, OPENCODE_PASSWORD: password },
     stdio: ["ignore", "pipe", "pipe"],
     // npm installs `opencode` as a .cmd shim on Windows, which spawn cannot run without a shell.
     // hostname and port are validated loopback values above, so nothing user-controlled reaches the shell.

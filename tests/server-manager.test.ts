@@ -20,6 +20,7 @@ import {
   ensureServer,
   registerShutdownHandlers,
   resetShutdownRegisteredForTests,
+  resolveServerAuth,
 } from "../src/server-manager.js";
 
 // ─── Fixtures ────────────────────────────────────────────────────────────
@@ -229,6 +230,14 @@ describe("startServer", () => {
     expect(result).toEqual({ url: "http://127.0.0.1:4096", version: "2.1.2", password });
     const probe = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/info"))!;
     expect((probe[1] as RequestInit).headers).toMatchObject({ Authorization: basic("opencode", password) });
+  });
+
+  it("overrides an inherited OPENCODE_PASSWORD, which OpenCode 2.x reads first", async () => {
+    vi.stubEnv("OPENCODE_PASSWORD", "inherited");
+    await startServer("http://127.0.0.1:4096", 5000);
+    const { env } = spawnMock.mock.calls[0][2];
+    expect(env.OPENCODE_PASSWORD).toBe(env.OPENCODE_SERVER_PASSWORD);
+    expect(env.OPENCODE_PASSWORD).not.toBe("inherited");
   });
 
   it("generates a fresh password for every start", async () => {
@@ -537,5 +546,27 @@ describe("Issue #18: explicit server ownership", () => {
     route = () => refused();
     await expect(ensureServer({ baseUrl, autoServe: true })).rejects.toThrow("local loopback HTTP URL");
     expect(spawnMock).not.toHaveBeenCalled();
+  });
+});
+
+// ─── resolveServerAuth ───────────────────────────────────────────────────
+
+describe("resolveServerAuth", () => {
+  it("prefers OPENCODE_SERVER_PASSWORD and falls back to OPENCODE_PASSWORD", () => {
+    expect(resolveServerAuth({ OPENCODE_SERVER_PASSWORD: "a", OPENCODE_PASSWORD: "b" }).password).toBe("a");
+    expect(resolveServerAuth({ OPENCODE_PASSWORD: "b" }).password).toBe("b");
+    expect(resolveServerAuth({}).password).toBeUndefined();
+  });
+
+  it("defaults the username to opencode and stays silent", () => {
+    expect(resolveServerAuth({}).username).toBe("opencode");
+    expect(resolveServerAuth({ OPENCODE_SERVER_USERNAME: "opencode" }).username).toBe("opencode");
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it("warns once on stderr when the username is not opencode, but keeps the value", () => {
+    expect(resolveServerAuth({ OPENCODE_SERVER_USERNAME: "alice" }).username).toBe("alice");
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+    expect(String(consoleErrorSpy.mock.calls[0][0])).toContain("OPENCODE_SERVER_USERNAME");
   });
 });
