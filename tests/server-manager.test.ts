@@ -352,6 +352,29 @@ describe("startServer", () => {
     await pending;
   });
 
+  it("accepts the older `opencode server listening on` prefix", async () => {
+    spawnMock.mockImplementation((_cmd: string, args: string[], options: any) => {
+      const proc = new FakeProcess();
+      spawned.push({ proc, password: options.env.OPENCODE_SERVER_PASSWORD, url: "http://127.0.0.1:4096", args, options });
+      setImmediate(() => proc.stdout.emit("data", Buffer.from("opencode server listening on http://127.0.0.1:4096\n")));
+      return proc;
+    });
+    expect((await startServer("http://127.0.0.1:4096", 5000)).url).toBe("http://127.0.0.1:4096");
+  });
+
+  it("accepts the older prefix split across two chunks", async () => {
+    spawnMock.mockImplementation((_cmd: string, args: string[], options: any) => {
+      const proc = new FakeProcess();
+      spawned.push({ proc, password: options.env.OPENCODE_SERVER_PASSWORD, url: "http://127.0.0.1:4096", args, options });
+      setImmediate(() => {
+        proc.stdout.emit("data", Buffer.from("opencode server list"));
+        proc.stdout.emit("data", Buffer.from("ening on http://127.0.0.1:4096\r\n"));
+      });
+      return proc;
+    });
+    expect((await startServer("http://127.0.0.1:4096", 5000)).url).toBe("http://127.0.0.1:4096");
+  });
+
   it.each(["http://remote.example:4096", "https://localhost:4096", "http://localhost:4096/proxy", "http://0.0.0.0:4096"])(
     "refuses to spawn for non-loopback or prefixed URL %s",
     async (baseUrl) => {
