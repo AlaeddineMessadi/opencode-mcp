@@ -189,7 +189,13 @@ export async function startServer(
     // Pin the username too: the child would otherwise inherit OPENCODE_SERVER_USERNAME.
     env: { ...process.env, OPENCODE_SERVER_USERNAME: username, OPENCODE_SERVER_PASSWORD: password },
     stdio: ["ignore", "pipe", "pipe"],
+    // npm installs `opencode` as a .cmd shim on Windows, which spawn cannot run without a shell.
+    // hostname and port are validated loopback values above, so nothing user-controlled reaches the shell.
+    shell: process.platform === "win32",
+    windowsHide: true,
   });
+  // Record the child right away so a shutdown before it reports listening still kills it.
+  managedServer = { proc, url: baseUrl };
 
   let settled = false;
   const url = await new Promise<string>((resolve, reject) => {
@@ -198,6 +204,7 @@ export async function startServer(
       settled = true;
       clearTimeout(timer);
       killSpawned();
+      if (managedServer?.proc === proc) managedServer = null;
       reject(error);
     };
     const timer = setTimeout(() => {

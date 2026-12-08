@@ -317,6 +317,31 @@ describe("startServer", () => {
     expect((await startServer("http://127.0.0.1:4096", 5000)).url).toBe("http://127.0.0.1:4096");
   });
 
+  it("spawns through the shell and hides the window on Windows so npm .cmd shims resolve", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      await startServer("http://127.0.0.1:4096", 5000);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+    expect(spawnMock.mock.calls[0][2]).toMatchObject({ shell: true, windowsHide: true });
+  });
+
+  it("does not use a shell on other platforms", async () => {
+    await startServer("http://127.0.0.1:4096", 5000);
+    expect(spawnMock.mock.calls[0][2].shell).toBe(false);
+  });
+
+  it("kills the child on shutdown even before it reports listening", async () => {
+    fakeOpencode({ listen: false });
+    const pending = startServer("http://127.0.0.1:4096", 100).catch(() => {});
+    await new Promise((resolve) => setImmediate(resolve));
+    stopServer();
+    expect(spawned[0].proc.kill).toHaveBeenCalled();
+    await pending;
+  });
+
   it.each(["http://remote.example:4096", "https://localhost:4096", "http://localhost:4096/proxy", "http://0.0.0.0:4096"])(
     "refuses to spawn for non-loopback or prefixed URL %s",
     async (baseUrl) => {
