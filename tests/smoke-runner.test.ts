@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { FIXTURE_MARKER, runSmoke, smokeEnvironment, smokeOptions } from "../scripts/mcp-smoke-test.mjs";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
+import { createFixture, FIXTURE_MARKER, runSmoke, smokeEnvironment, smokeOptions } from "../scripts/mcp-smoke-test.mjs";
 
 const result = (text = "fixture response", structuredContent?: Record<string, unknown>) => ({
   content: [{ type: "text", text }], ...(structuredContent ? { structuredContent } : {}),
@@ -121,6 +123,19 @@ describe("isolated smoke runner", () => {
     expect((await runSmoke({ client, directory })).exitCode).toBe(1);
     expect(client.listTools).toHaveBeenCalledTimes(2);
     expect(client.close).toHaveBeenCalledOnce();
+  });
+});
+
+describe("disposable smoke fixture", () => {
+  it("creates a git-backed fixture directory and removes it on cleanup", async () => {
+    const fixture = await createFixture();
+    try {
+      expect(await stat(join(fixture.directory, "README.md"))).toBeTruthy();
+      expect(await stat(join(fixture.directory, "opencode.json"))).toBeTruthy();
+    } finally {
+      await fixture.cleanup();
+    }
+    await expect(stat(fixture.directory)).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
 

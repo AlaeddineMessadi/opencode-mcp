@@ -5,7 +5,74 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [4.0.0] - 2026-12-08
+
+OpenCode 2.x support. Tested against OpenCode 2.4.6: a live, model-free smoke run passed 22/22 checks. Earlier revisions of this work were also verified against 2.1.2 and 2.2.5. OpenCode 1.x users stay on 3.x with `npx -y opencode-mcp@3`.
+
+Thanks to @norandom for the OpenCode 2.x port (#35), @bonsai for the detailed v2 report (#31), @Rahulsharma0810 for the OpenChamber auth work (#34) and the health check report (#38), and @brocasm for testing interest in the V2 work. This release is built on your reports and code.
+
+Fixes #31 (v2 auto-serve hang) and #38 (base URL ending in `/api` behind OpenChamber).
+
+### Breaking changes
+
+- Require an OpenCode 2.x server (tested against 2.4.6). All requests use the `/api/*` server API through the `@opencode-ai/sdk` v2 client (`^1.19.3`, `./v2/client`). An OpenCode 1.x server is detected at startup and rejected with an upgrade message; stay on 3.x to keep using OpenCode 1.x.
+- OpenCode 2.x always enforces HTTP Basic authentication. For an external server, `OPENCODE_SERVER_PASSWORD` (or the `OPENCODE_PASSWORD` alias) must match the server's password. The username is fixed to `opencode` on 2.x, and any other `OPENCODE_SERVER_USERNAME` logs a warning. A server started without a password prints a generated one at startup. A rejected password now produces an explicit credentials error.
+- Remove prompt-level structured output. OpenCode 2.x dropped response formats, so the `format` parameter is gone from `opencode_ask`, `opencode_reply`, `opencode_run`, `opencode_fire`, `opencode_provider_test`, `opencode_message_send`, and `opencode_message_send_async`. Ask for machine-readable output in the prompt text instead.
+- `opencode_question_reply` now answers an OpenCode 2.x form: it takes `answer`, an object keyed by form field key, instead of `answers`. It and `opencode_question_reject` accept an optional `sessionId`, looked up from the pending form list when omitted.
+- Tool parameter changes following the 2.x API:
+  - `opencode_message_send` drops `noReply` and `system`, and adds `timeoutMs`; `opencode_ask` drops `system`.
+  - `opencode_command_execute` drops `agent`, `providerID`, `modelID`, and `variant`; `opencode_shell_execute` drops `agent`, `providerID`, and `modelID`.
+  - `opencode_session_summarize` compacts a session and no longer takes a provider/model/variant.
+  - `opencode_session_revert` replaces `partID` with `files`; `opencode_session_unrevert` discards staged revert changes.
+  - `opencode_find_text` matches file and directory paths; OpenCode 2.x has no line-level text search. `opencode_find_file` drops `searchDirectory`.
+  - `opencode_auth_set` drops `type` and adds an optional `label`. `opencode_provider_oauth_authorize` takes an optional `methodID` instead of `method`/`inputs`; `opencode_provider_oauth_callback` takes `attemptID` and an optional `code` instead of `callbackData`.
+  - `opencode_config_update` is limited to the fields OpenCode 2.x can patch (currently `shell`).
+
+### Changed
+
+- Select models per session. New sessions are created with the chosen model; passing a model or `variant` for an existing session switches its model for later turns.
+- Submit prompts to OpenCode's asynchronous session inbox and correlate completion with the idle marker that closes the submitted turn. Interrupted and failed turns map to `cancelled` and `failed`.
+- Questions are backed by OpenCode 2.x forms. Job input still takes one answer array per field in field order and maps it to field keys, option values, booleans, and numbers.
+- Cancellation (`opencode_job_cancel`, `opencode_session_abort`) uses OpenCode's session interrupt. `opencode_session_abort` adds an optional `resume` flag.
+- `opencode_session_create` accepts optional `agent`, `providerID`, and `modelID`; `opencode_session_permission` accepts an optional `message`.
+- Health checks use `GET /api/info`. Events come from the single `/api/event` stream, scoped by directory for project polling and unscoped for global polling.
+- `OPENCODE_AUTO_SERVE=true` now spawns `opencode serve` directly with a randomly generated private password instead of using the SDK launcher.
+- The 3.1.0 OpenChamber sign-in and `OPENCODE_SERVER_TOKEN` bearer auth carry over and apply to API requests, the `/api/event` stream and the `/api/info` probe. They need OpenChamber 2.0 or newer, which fronts OpenCode 2.x and passes `/api/*` through unchanged.
+
+### Fixed
+
+- Select agents through the session agent surface: new sessions take `agent` at creation, existing sessions switch with `POST /api/session/{id}/agent`. The 2.x prompt endpoint silently drops an `agent` field.
+- Queue prompts with `delivery: "queue"` so a prompt dispatched while a turn runs executes as its own turn; the server's default `steer` merges it into the running turn.
+- Page session messages with the opaque `cursor` while observing, so a job still finishes when its turn spans more than the server's page size.
+- End the observed turn at its idle marker instead of the next user message. A steered follow-up no longer truncates the turn, and the merged turn's idle marker completes the original job.
+- `opencode_ask` and `opencode_reply` no longer present a partial answer as final when the wait deadline expires: the result is flagged `timedOut`, marked as an error, and carries a `TIMEOUT` note with the session to resume. Failures of the wait endpoint itself now surface instead of being swallowed.
+- Read pending job inputs from the per-session `GET /api/session/{id}/form` and `GET /api/session/{id}/permission` routes instead of the location-scoped lists, which only cover the server's current directory.
+- Windows smoke runs: `scripts/mcp-smoke-test.mjs` silently exited 0 without running anything when the direct-invocation path check mismatched (drive junctions, substituted or differently-spelled paths); it now compares real paths, so the checks actually execute. Disposable-fixture cleanup no longer crashes a passing run on `EBUSY`: deletion retries through transient handle lag, and when a long-lived OpenCode server still holds a project-watcher handle on the fixture directory, the script warns with the path and keeps the exit code tied to the smoke results.
+- Auto-serve on Windows: spawn `opencode serve` through the shell so npm `.cmd` shims resolve (host and port are validated loopback values), track the child from spawn so an early shutdown still stops it, and stop the whole process tree with `taskkill /T` so the real server does not outlive the `cmd.exe` shim.
+- Auto-serve sets `OPENCODE_PASSWORD` as well as `OPENCODE_SERVER_PASSWORD` for the child, because OpenCode 2.x reads `OPENCODE_PASSWORD` first. External servers also accept `OPENCODE_PASSWORD`, and a non-default `OPENCODE_SERVER_USERNAME` logs a warning.
+- Strip a trailing `/api` from `OPENCODE_BASE_URL` (common with OpenChamber) instead of requesting `/api/api/info`.
+- `opencode_shell_execute` sends a generated id and returns it; `opencode_command_execute` reports that the command was submitted instead of returning an empty string.
+- A 401 from the OpenCode server now points at `OPENCODE_SERVER_PASSWORD` instead of provider API key tools.
+- Override `cross-spawn` to 7.1.2 or newer to clear the production audit advisories.
+- Long turns no longer fail with "submission outcome unknown". The wait endpoint answers only once the session is idle and takes no timeout, so one request was cut off by the client's 120 second default. `opencode_ask`, `opencode_reply` and `opencode_message_send` now wait in 240 second chunks until your deadline. Then `opencode_ask` and `opencode_reply` return the `TIMEOUT` result with the session to resume, and `opencode_message_send` returns a timeout error with an `opencode_wait` hint.
+- `opencode_message_send` no longer returns an older answer when its own turn is not in the history yet. It reports the turn as not found or still queued, with an `opencode_wait` hint for that message id.
+
+### Removed
+
+- Tools without an OpenCode 2.x equivalent: `opencode_find_symbol`, `opencode_formatter_status`, `opencode_instance_dispose`, `opencode_log`, `opencode_lsp_status`, `opencode_session_init`, `opencode_session_share`, `opencode_session_todo`, `opencode_session_unshare`, `opencode_tool_ids`, and `opencode_tool_list`.
+- All nine TUI control tools (`opencode_tui_*`).
+- The OpenCode 1.18.31 response-format history-serialization workaround and the `StructuredOutput` permission guidance.
+- Tool count: 67 in the full profile (down from 87); the essential profile still exposes 25.
+
+### Migration notes
+
+- Upgrade OpenCode to 2.x and restart its server before upgrading the MCP.
+- Set `OPENCODE_SERVER_PASSWORD` in the MCP client environment to the server's password, or use `OPENCODE_AUTO_SERVE=true` for a local child server.
+- Remove `format` arguments from prompt calls and request the desired output shape in the prompt. Replace calls to removed tools; session todos are no longer exposed.
+- Update direct `opencode_question_reply` callers to send `answer: {"<field-key>": value}`. Use `opencode_question_list` to inspect field keys. `opencode_job_input` responses are unchanged.
+- Passing a model on a follow-up now changes the session's model for later turns, not only the current prompt.
+- OpenChamber users: upgrade to OpenChamber 2.0 or newer. A trailing `/api` on `OPENCODE_BASE_URL` is accepted and removed for you.
+- `opencode_command_execute` cannot match a slash command to its result until anomalyco/opencode#49690 ships. It reports the command as submitted; read the session messages to see the outcome.
 
 ## [3.1.0] - 2026-10-29
 
