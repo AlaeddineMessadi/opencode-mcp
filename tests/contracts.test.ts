@@ -186,6 +186,30 @@ describe("machine-readable response contracts", () => {
     }
   });
 
+  it("sends a generated id with shell commands and returns it", async () => {
+    const { client, call } = capture();
+    client.post.mockResolvedValue(undefined); // 204, no body
+    const result = await call("opencode_shell_execute", { sessionId: "ses_example", command: "ls" });
+    const [path, body] = client.post.mock.lastCall!;
+    expect(path).toBe("/api/session/ses_example/shell");
+    expect(body).toEqual({ id: expect.stringMatching(/^msg_[a-f0-9]{26}$/), command: "ls" });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).not.toBe("");
+    expect(result.content[0].text).toContain(body.id);
+    expect(result.structuredContent.data).toMatchObject({ sessionId: "ses_example", id: body.id, status: "submitted" });
+  });
+
+  it("says a slash command was submitted when the server returns no body", async () => {
+    const { client, call } = capture();
+    client.post.mockResolvedValue(undefined);
+    const result = await call("opencode_command_execute", { sessionId: "ses_example", command: "init" });
+    expect(client.post.mock.lastCall).toEqual(["/api/session/ses_example/command", { name: "init", text: "" }, { directory: undefined }]);
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toMatch(/submitted/i);
+    expect(result.content[0].text).toContain("opencode_conversation");
+    expect(result.structuredContent.data).toMatchObject({ sessionId: "ses_example", command: "init", status: "submitted" });
+  });
+
   it("waits for the synchronous turn and returns its own assistant answer", async () => {
     const { client, call } = capture();
     client.post.mockImplementation(async (path: string) => path.endsWith("/prompt") ? inboxUser("msg_new", 4) : undefined);

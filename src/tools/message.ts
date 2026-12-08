@@ -246,7 +246,16 @@ export function registerMessageTools(
           body,
           { directory },
         );
-        return toolResult(formatMessageResponse(result), false, { data: result });
+        if (result !== undefined && result !== null && result !== "") {
+          return toolResult(formatMessageResponse(result), false, { data: result });
+        }
+        // The server answers 204 and returns no invocation id (upstream anomalyco/opencode#49690).
+        return toolResult(
+          `Command /${command} submitted. Its result cannot be matched to this call yet because OpenCode returns no invocation id. ` +
+            `Read the session messages with opencode_conversation({sessionId: "${sessionId}"}) to see the outcome.`,
+          false,
+          { data: { sessionId, command, status: "submitted" } },
+        );
       } catch (e) {
         return toolError(e);
       }
@@ -263,12 +272,18 @@ export function registerMessageTools(
     },
     async ({ sessionId, command, directory }) => {
       try {
-        const result = await client.post(
+        // The server answers 204 with no body, so send our own id to identify this run in the session messages.
+        const id = createMessageId();
+        await client.post(
           `/api/session/${encodeURIComponent(sessionId)}/shell`,
-          { command },
+          { id, command },
           { directory },
         );
-        return toolResult(formatMessageResponse(result), false, { data: result });
+        return toolResult(
+          `Shell command submitted (id: ${id}). Read the session messages with opencode_conversation({sessionId: "${sessionId}"}) to see its output.`,
+          false,
+          { data: { sessionId, id, status: "submitted" } },
+        );
       } catch (e) {
         return toolError(e);
       }
