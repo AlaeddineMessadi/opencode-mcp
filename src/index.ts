@@ -5,11 +5,11 @@ import { OpenCodeClient } from "./client.js";
 import { JobService } from "./jobs.js";
 import { TaskTransport } from "./task-transport.js";
 import { createServer } from "./app.js";
-import { registerShutdownHandlers, resolveServerAuth } from "./server-manager.js";
+import { registerShutdownHandlers, resolveServerAuth, normalizeBaseUrl } from "./server-manager.js";
 import { setModelDefaults } from "./helpers.js";
 
 async function main() {
-  const baseUrl = process.env.OPENCODE_BASE_URL ?? "http://127.0.0.1:4096";
+  const baseUrl = normalizeBaseUrl(process.env.OPENCODE_BASE_URL ?? "http://127.0.0.1:4096");
   const { username, password } = resolveServerAuth();
   const token = process.env.OPENCODE_SERVER_TOKEN || undefined;
   const openchamberPassword = process.env.OPENCODE_OPENCHAMBER_PASSWORD || undefined;

@@ -55,6 +55,18 @@ export function resolveServerAuth(env: NodeJS.ProcessEnv = process.env): { usern
   return { username, password: env.OPENCODE_SERVER_PASSWORD ?? env.OPENCODE_PASSWORD };
 }
 
+/**
+ * Trim trailing slashes and one trailing `/api`. OpenChamber 1.x setups use a
+ * base URL ending in `/api`, but this client already appends `/api/...` itself.
+ */
+export function normalizeBaseUrl(raw: string): string {
+  const trimmed = raw.replace(/\/+$/, "");
+  const match = /^(https?:\/\/[^/]+(?:\/[^/]+)*)\/api$/.exec(trimmed);
+  if (!match) return trimmed;
+  console.error(`Note: OPENCODE_BASE_URL ends in /api; using ${match[1]} instead because the client adds /api itself.`);
+  return match[1];
+}
+
 let managedServer: { proc: ChildProcess; url: string } | null = null;
 let shutdownRegistered = false;
 

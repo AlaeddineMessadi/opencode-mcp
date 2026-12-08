@@ -21,6 +21,7 @@ import {
   registerShutdownHandlers,
   resetShutdownRegisteredForTests,
   resolveServerAuth,
+  normalizeBaseUrl,
 } from "../src/server-manager.js";
 
 // ─── Fixtures ────────────────────────────────────────────────────────────
@@ -568,5 +569,33 @@ describe("resolveServerAuth", () => {
     expect(resolveServerAuth({ OPENCODE_SERVER_USERNAME: "alice" }).username).toBe("alice");
     expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
     expect(String(consoleErrorSpy.mock.calls[0][0])).toContain("OPENCODE_SERVER_USERNAME");
+  });
+});
+
+// ─── normalizeBaseUrl ────────────────────────────────────────────────────
+
+describe("normalizeBaseUrl", () => {
+  it.each([
+    ["http://127.0.0.1:4096", "http://127.0.0.1:4096"],
+    ["http://127.0.0.1:4096/", "http://127.0.0.1:4096"],
+    ["https://host/proxy/", "https://host/proxy"],
+    ["https://api", "https://api"],
+  ])("leaves %s as %s without a note", (input, expected) => {
+    expect(normalizeBaseUrl(input)).toBe(expected);
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["https://host/api", "https://host"],
+    ["https://host/api/", "https://host"],
+    ["http://localhost:3000/prefix/api//", "http://localhost:3000/prefix"],
+  ])("strips a trailing /api from %s and says so once", (input, expected) => {
+    expect(normalizeBaseUrl(input)).toBe(expected);
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+    expect(String(consoleErrorSpy.mock.calls[0][0])).toContain("/api");
+  });
+
+  it("strips only one /api", () => {
+    expect(normalizeBaseUrl("https://host/api/api")).toBe("https://host/api");
   });
 });
