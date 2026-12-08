@@ -10,8 +10,8 @@ import { EventEmitter } from "node:events";
  * mock `node:child_process.spawn` and `fetch`, so no real server is started.
  */
 
-const { spawnMock } = vi.hoisted(() => ({ spawnMock: vi.fn() }));
-vi.mock("node:child_process", () => ({ spawn: spawnMock }));
+const { spawnMock, spawnSyncMock } = vi.hoisted(() => ({ spawnMock: vi.fn(), spawnSyncMock: vi.fn() }));
+vi.mock("node:child_process", () => ({ spawn: spawnMock, spawnSync: spawnSyncMock }));
 
 import {
   isServerRunning,
@@ -352,6 +352,23 @@ describe("startServer", () => {
     await pending;
   });
 
+  it("kills the whole process tree on Windows, since the child is the cmd.exe shim", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      fakeOpencode({ listen: false });
+      const pending = startServer("http://127.0.0.1:4096", 100).catch(() => {});
+      await new Promise((resolve) => setImmediate(resolve));
+      (spawned[0].proc as any).pid = 4242;
+      stopServer();
+      await pending;
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+    expect(spawnSyncMock).toHaveBeenCalledWith("taskkill", ["/pid", "4242", "/T", "/F"], { windowsHide: true });
+    expect(spawned[0].proc.kill).not.toHaveBeenCalled();
+  });
+
   it("accepts the older `opencode server listening on` prefix", async () => {
     spawnMock.mockImplementation((_cmd: string, args: string[], options: any) => {
       const proc = new FakeProcess();
@@ -579,6 +596,8 @@ describe("resolveServerAuth", () => {
   it("prefers OPENCODE_SERVER_PASSWORD and falls back to OPENCODE_PASSWORD", () => {
     expect(resolveServerAuth({ OPENCODE_SERVER_PASSWORD: "a", OPENCODE_PASSWORD: "b" }).password).toBe("a");
     expect(resolveServerAuth({ OPENCODE_PASSWORD: "b" }).password).toBe("b");
+    expect(resolveServerAuth({ OPENCODE_SERVER_PASSWORD: "", OPENCODE_PASSWORD: "b" }).password).toBe("b");
+    expect(resolveServerAuth({ OPENCODE_SERVER_PASSWORD: "" }).password).toBeUndefined();
     expect(resolveServerAuth({}).password).toBeUndefined();
   });
 

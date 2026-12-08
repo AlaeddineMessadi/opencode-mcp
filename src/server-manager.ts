@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 
 export interface ServerManagerOptions {
   baseUrl: string;
@@ -52,7 +52,7 @@ export function resolveServerAuth(env: NodeJS.ProcessEnv = process.env): { usern
   if (username !== "opencode") {
     console.error(`Warning: OPENCODE_SERVER_USERNAME is "${username}", but OpenCode 2.x always uses the username "opencode". Authentication may fail.`);
   }
-  return { username, password: env.OPENCODE_SERVER_PASSWORD ?? env.OPENCODE_PASSWORD };
+  return { username, password: env.OPENCODE_SERVER_PASSWORD || env.OPENCODE_PASSWORD || undefined };
 }
 
 /**
@@ -117,7 +117,22 @@ function killManagedServer(): void {
   if (!managedServer) return;
   const { proc } = managedServer;
   managedServer = null;
-  try { proc.kill(); } catch { /* already gone */ }
+  killProcessTree(proc);
+}
+
+/**
+ * On Windows the child is cmd.exe running the npm `opencode.cmd` shim, so
+ * `proc.kill()` would leave the real server running and holding the port.
+ * `taskkill /T` stops the whole tree. spawnSync also works in an exit handler.
+ */
+function killProcessTree(proc: ChildProcess): void {
+  try {
+    if (process.platform === "win32" && proc.pid) {
+      spawnSync("taskkill", ["/pid", String(proc.pid), "/T", "/F"], { windowsHide: true });
+    } else {
+      proc.kill();
+    }
+  } catch { /* already gone */ }
 }
 
 function parseBaseUrl(baseUrl: string): { hostname: string; port: number } {
@@ -235,9 +250,7 @@ export async function startServer(
     const timer = setTimeout(() => {
       fail(new Error(`Timeout waiting for the OpenCode server to start after ${timeoutMs}ms`));
     }, timeoutMs);
-    const killSpawned = () => {
-      try { proc.kill(); } catch { /* already gone */ }
-    };
+    const killSpawned = () => killProcessTree(proc);
     let output = "";
     const onLine = (line: string) => {
       if (settled) return;
