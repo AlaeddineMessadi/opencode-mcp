@@ -1271,6 +1271,24 @@ describe("Tool handlers", () => {
       expect(calls[1][1]).toEqual({ text: "hello", delivery: "queue" });
     });
 
+    it("does not return an older turn's answer when the submitted turn is not in the history", async () => {
+      const mockClient = promptFlowClient({
+        sessionId: "s1",
+        // msg_user is still queued: the history only holds the previous turn.
+        turn: [
+          userMessage("msg_old", undefined, T0 - 200),
+          assistantMessage("msg_old_asst", [textPart("Old answer")], T0 - 150),
+          idleMessage("msg_old_idle", "succeeded", T0 - 100),
+        ],
+      });
+      const handler = handlersFor(registerMessageTools, mockClient).get("opencode_message_send")!;
+      const result = await handler({ sessionId: "s1", text: "hello" });
+      expect(result.content[0].text).not.toContain("Old answer");
+      expect(result.content[0].text).toContain("not found");
+      expect(result.content[0].text).toContain('opencode_wait({sessionId: "s1", messageId: "msg_user"})');
+      expect(result.isError).toBe(true);
+    });
+
     it("returns 'Empty response.' when formatted output is empty string", async () => {
       const mockClient = promptFlowClient({ sessionId: "s1", ack: null, turn: [] });
       const handler = handlersFor(registerMessageTools, mockClient).get("opencode_message_send")!;

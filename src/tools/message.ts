@@ -136,10 +136,18 @@ export function registerMessageTools(
 
         const messages = await readSessionMessages(client, sessionId, directory, {}, { targetId: messageId });
         const targetIndex = messageId ? messages.findIndex((m) => m?.id === messageId) : -1;
+        // An unseen turn is still queued; never fall back to an older answer.
+        if (messageId && targetIndex < 0) {
+          return toolResult(
+            `Turn ${messageId} not found in the session history or still queued. Use opencode_wait({sessionId: "${sessionId}", messageId: "${messageId}"}) to keep waiting.`,
+            true,
+            { data: submitted },
+          );
+        }
         // The turn is everything after our user message, up to and including
         // the idle marker that closes it; a newer queued turn starts only
         // after that marker.
-        const rest = targetIndex >= 0 ? messages.slice(targetIndex + 1) : messages;
+        const rest = targetIndex >= 0 ? messages.slice(targetIndex + 1) : [];
         const idleIndex = rest.findIndex((m) => m?.type === "idle");
         const turn = idleIndex >= 0 ? rest.slice(0, idleIndex + 1) : rest;
         const assistant = [...turn].reverse().find((m) => m?.type === "assistant");
