@@ -6,7 +6,7 @@
 - [OpenCode](https://opencode.ai/docs/) **2.x** installed and a provider configured for model calls. Version 4.0.0 rejects OpenCode 1.x servers.
 - An MCP client capable of launching a stdio server.
 
-These instructions cover version 4.0.0. Review the [migration notes](../CHANGELOG.md#400---2026-10-22) when upgrading from 3.x.
+These instructions cover version 4.0.0. Review the [migration notes](../CHANGELOG.md#400---2026-12-08) when upgrading from 3.x.
 
 ## 1. Start OpenCode
 
