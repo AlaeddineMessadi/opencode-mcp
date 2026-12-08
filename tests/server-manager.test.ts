@@ -339,7 +339,13 @@ describe("startServer", () => {
   });
 
   it("does not use a shell on other platforms", async () => {
-    await startServer("http://127.0.0.1:4096", 5000);
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "linux" });
+    try {
+      await startServer("http://127.0.0.1:4096", 5000);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
     expect(spawnMock.mock.calls[0][2].shell).toBe(false);
   });
 
