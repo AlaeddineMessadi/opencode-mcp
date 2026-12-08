@@ -6,7 +6,7 @@
 import { z } from "zod";
 import { McpServer, type ToolContext } from "../mcp-server.js";
 import { OpenCodeClient } from "../client.js";
-import { JobService, observeSession, readSessionMessages, type JobSnapshot } from "../jobs.js";
+import { JobService, observeSession, readSessionMessages, waitForSessionIdle, type JobSnapshot } from "../jobs.js";
 import { createRequestContext, abortableSleep, withAbort } from "../async.js";
 import { dispatchShape, runShape } from "../job-contract.js";
 import { switchSessionModel } from "./message.js";
@@ -89,22 +89,10 @@ async function promptAndWait(
   );
   const messageId = typeof user?.id === "string" ? user.id : undefined;
 
-  let timedOut = false;
-  const waitContext = createRequestContext({ signal: opts.signal, timeout: opts.timeoutMs ?? 600_000 });
-  try {
-    await client.post(`/api/experimental/session/${encodeURIComponent(sessionId)}/wait`, undefined, {
-      signal: waitContext.signal, deadline: waitContext.deadline, directory,
-    });
-  } catch (error) {
-    // Only the wait's own deadline leaves the turn legitimately running;
-    // every other failure (unauthorized, not found, unavailable, network)
-    // must surface instead of masquerading as a finished or partial answer.
-    if (opts.signal?.aborted) throw error;
-    if (!waitContext.signal.aborted) throw error;
-    timedOut = true;
-  } finally {
-    waitContext.dispose();
-  }
+  // Only the wait's own deadline leaves the turn legitimately running;
+  // every other failure (unauthorized, not found, unavailable, network)
+  // must surface instead of masquerading as a finished or partial answer.
+  const timedOut = await waitForSessionIdle(client, sessionId, { signal: opts.signal, timeoutMs: opts.timeoutMs ?? 600_000, directory });
 
   const messages = await readSessionMessages(client, sessionId, directory,
     { ...(opts.signal ? { signal: opts.signal } : {}) }, { targetId: messageId });

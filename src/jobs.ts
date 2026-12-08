@@ -147,6 +147,43 @@ async function pendingInputs(client: OpenCodeClient, sessionId: string, director
   return inputs;
 }
 
+/** Longest single wait request: Node's fetch drops a response whose headers take over ~300s. */
+export const SESSION_WAIT_CHUNK_MS = 240_000;
+
+/**
+ * Long-poll the wait endpoint until the session is idle. The endpoint takes no
+ * timeout and only answers once idle, so it is re-issued in chunks until the
+ * caller's budget runs out. Resolves `true` when that budget elapsed; caller
+ * cancellation and every other failure reject.
+ */
+export async function waitForSessionIdle(
+  client: OpenCodeClient, sessionId: string,
+  opts: { signal?: AbortSignal; timeoutMs: number; directory?: string },
+): Promise<boolean> {
+  const overall = createRequestContext({ signal: opts.signal, timeout: opts.timeoutMs });
+  try {
+    for (;;) {
+      const chunk = createRequestContext({ signal: overall.signal, deadline: overall.deadline, timeout: SESSION_WAIT_CHUNK_MS });
+      try {
+        await client.post(`/api/experimental/session/${segment(sessionId)}/wait`, undefined, {
+          signal: chunk.signal, deadline: chunk.deadline, timeout: SESSION_WAIT_CHUNK_MS, directory: opts.directory,
+        });
+        return false;
+      } catch (error) {
+        if (opts.signal?.aborted) throw error;
+        // Only the chunk's own deadline means "still running"; the client's
+        // timer for that deadline may fire before the chunk's, hence the clock.
+        if (!chunk.signal.aborted && Date.now() < chunk.deadline) throw error;
+        if (overall.signal.aborted || Date.now() >= overall.deadline) return true;
+      } finally {
+        chunk.dispose();
+      }
+    }
+  } finally {
+    overall.dispose();
+  }
+}
+
 /**
  * Read a session's messages in ascending creation order, paging with the
  * opaque cursor until the observed turn is complete. Pages arrive newest

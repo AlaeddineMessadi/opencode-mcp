@@ -1,8 +1,7 @@
 import { z } from "zod";
 import { McpServer } from "../mcp-server.js";
 import { OpenCodeClient } from "../client.js";
-import { createRequestContext } from "../async.js";
-import { createMessageId, readSessionMessages } from "../jobs.js";
+import { createMessageId, readSessionMessages, waitForSessionIdle } from "../jobs.js";
 import {
   toolResult,
   toolError,
@@ -130,13 +129,9 @@ export function registerMessageTools(
         const messageId = typeof submitted?.id === "string" ? submitted.id : undefined;
 
         // Wait for the session to become idle, then read the answer.
-        const context = createRequestContext({ timeout: timeoutMs ?? 300000 });
-        try {
-          await client.post(`/api/experimental/session/${encodeURIComponent(sessionId)}/wait`, undefined, {
-            signal: context.signal, deadline: context.deadline, directory,
-          });
-        } finally {
-          context.dispose();
+        const waitMs = timeoutMs ?? 300000;
+        if (await waitForSessionIdle(client, sessionId, { timeoutMs: waitMs, directory })) {
+          throw new Error(`Timed out after ${waitMs} ms waiting for the run to finish; it may still be running. Use opencode_wait({sessionId: "${sessionId}"${messageId ? `, messageId: "${messageId}"` : ""}}) to keep waiting.`);
         }
 
         const messages = await readSessionMessages(client, sessionId, directory, {}, { targetId: messageId });

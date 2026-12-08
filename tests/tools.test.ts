@@ -519,6 +519,77 @@ describe("Tool handlers", () => {
       }
     });
 
+    it("re-polls the wait endpoint in chunks so long turns reach the TIMEOUT answer", async () => {
+      vi.useFakeTimers();
+      try {
+        const mockClient = promptFlowClient({
+          sessionId: "s1",
+          turn: [userMessage("msg_user"), assistantMessage("msg_asst", [textPart("Half an answer")])],
+        });
+        const post = mockClient.post as ReturnType<typeof vi.fn>;
+        const original = post.getMockImplementation()!;
+        const waits: Array<{ timeout?: number }> = [];
+        post.mockImplementation((path: string, body?: unknown, opts?: { signal?: AbortSignal; timeout?: number }) => {
+          if (path.endsWith("/wait")) {
+            waits.push({ timeout: opts?.timeout });
+            // The server holds the request until idle; only the client side ends it.
+            return new Promise((_resolve, reject) => {
+              const signal = opts?.signal;
+              if (signal?.aborted) return reject(signal.reason ?? new Error("aborted"));
+              signal?.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
+            });
+          }
+          return original(path, body, opts);
+        });
+        const askHandler = handlersFor(registerWorkflowTools, mockClient).get("opencode_ask")!;
+        const pending = askHandler({ prompt: "test" });
+        // A chunk ends without completion: the tool must poll again, not fail.
+        await vi.advanceTimersByTimeAsync(240_000);
+        expect(waits.length).toBe(2);
+        await vi.advanceTimersByTimeAsync(360_000);
+        const result = await pending;
+        expect(waits.length).toBe(3);
+        // Every chunk stays under Node fetch's ~300s headers timeout and
+        // overrides the client's shorter default request timeout.
+        for (const wait of waits) expect(wait.timeout).toBeLessThanOrEqual(240_000);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent.timedOut).toBe(true);
+        expect(result.content[0].text).toContain("TIMEOUT");
+        expect(result.content[0].text).toContain("Half an answer");
+        expect(result.content[0].text).not.toContain("submission outcome unknown");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("returns the final answer when a later wait chunk sees the turn finish", async () => {
+      vi.useFakeTimers();
+      try {
+        const mockClient = promptFlowClient({ sessionId: "s1" });
+        const post = mockClient.post as ReturnType<typeof vi.fn>;
+        const original = post.getMockImplementation()!;
+        let waits = 0;
+        post.mockImplementation((path: string, body?: unknown, opts?: { signal?: AbortSignal }) => {
+          if (path.endsWith("/wait") && ++waits === 1) {
+            return new Promise((_resolve, reject) => {
+              opts?.signal?.addEventListener("abort", () => reject(opts.signal!.reason), { once: true });
+            });
+          }
+          return original(path, body, opts);
+        });
+        const askHandler = handlersFor(registerWorkflowTools, mockClient).get("opencode_ask")!;
+        const pending = askHandler({ prompt: "test" });
+        await vi.advanceTimersByTimeAsync(240_000);
+        const result = await pending;
+        expect(waits).toBe(2);
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent.timedOut).toBeUndefined();
+        expect(result.content[0].text).toContain("Here is the answer");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("surfaces wait endpoint failures instead of returning partial answers", async () => {
       const mockClient = promptFlowClient({ sessionId: "s1" });
       const post = mockClient.post as ReturnType<typeof vi.fn>;
