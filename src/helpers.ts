@@ -603,7 +603,12 @@ function diagnoseError(msg: string): string {
   const lower = msg.toLowerCase();
   const tips: string[] = [];
 
-  if (lower.includes("api key") || lower.includes("401") || lower.includes("403") || lower.includes("unauthorized") || lower.includes("forbidden")) {
+  if (/failed \(401\)/.test(msg)) {
+    // The OpenCode server itself rejected us, which is not a provider key problem.
+    tips.push("- Set OPENCODE_SERVER_PASSWORD to the server's password (OpenCode 2.x prints a generated one at startup)");
+    if (process.env.OPENCODE_SERVER_TOKEN) tips.push("- OPENCODE_SERVER_TOKEN is set: check that the bearer token is valid, it replaces Basic auth");
+    if (process.env.OPENCODE_OPENCHAMBER_PASSWORD) tips.push("- OPENCODE_OPENCHAMBER_PASSWORD is set: check that it matches the OpenChamber UI password");
+  } else if (lower.includes("api key") || lower.includes("401") || lower.includes("403") || lower.includes("unauthorized") || lower.includes("forbidden")) {
     tips.push("- Check credentials with `opencode_provider_test`");
     tips.push("- Set a key with `opencode_auth_set`");
   } else if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("aborted")) {

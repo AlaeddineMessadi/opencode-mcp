@@ -710,6 +710,23 @@ describe("toolError", () => {
     expect(result.content[0].text).toContain("opencode_auth_set");
   });
 
+  it("points a 401 from the OpenCode server at OPENCODE_SERVER_PASSWORD, not provider keys", () => {
+    const text = toolError(new Error("GET /api/session failed (401): Unauthorized")).content[0].text;
+    expect(text).toContain("OPENCODE_SERVER_PASSWORD");
+    expect(text).not.toContain("opencode_auth_set");
+    expect(text).not.toContain("OPENCODE_SERVER_TOKEN");
+    expect(text).not.toContain("OPENCODE_OPENCHAMBER_PASSWORD");
+  });
+
+  it("also names the bearer token and OpenChamber options when they are configured", () => {
+    vi.stubEnv("OPENCODE_SERVER_TOKEN", "t");
+    vi.stubEnv("OPENCODE_OPENCHAMBER_PASSWORD", "p");
+    const text = toolError(new Error("GET /api/session failed (401): Unauthorized")).content[0].text;
+    expect(text).toContain("OPENCODE_SERVER_TOKEN");
+    expect(text).toContain("OPENCODE_OPENCHAMBER_PASSWORD");
+    vi.unstubAllEnvs();
+  });
+
   it("suggests auth fix for API key errors", () => {
     const result = toolError(new Error("Invalid API key provided"));
     expect(result.content[0].text).toContain("Suggestions");
